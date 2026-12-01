@@ -14,17 +14,36 @@ latents are content-addressed so a re-run only renders the segments whose
 prompt or upstream changed.
 
 Segments run as independent asyncio tasks, one per segment, and each asks
-:class:`h3svc.chain.ChainScheduler` for a card.  A card is a replica, so this
-is the director's data-parallel wavefront: chain-internal segments start one
-``H3MG_X0_STEP_LAG`` step apart on two cards, and the downstream prefix is fed
-by :class:`h3svc.continuity.X0Relay` from the upstream's live x0.
+:class:`h3svc.chain.ChainScheduler` for a card.  The two director mechanisms are
+mutually exclusive, exactly as in ``director/batch_phases`` and
+``director/second_sampling``:
 
-Decode follows the director's split, too: the sampler decides when a card can
-never be dispatched again and hands it over; ``decode_worker`` coroutines pop
-those cards and decode finished segments while the remaining chains keep
-sampling.  The coordinator consumes the decoded segments in timeline order and
-writes the MP4, so a slow early segment never stalls a fast later one from
-being decoded.
+* ``guide`` (director ``apply_motion_context``) puts the upstream tail into the
+  conditioning keyframe channel and runs in chain order -- its source is the
+  upstream's *finished* latent, and it never also writes the latent head
+  ("两个都做 = 都不做").
+* ``continue`` (director ``apply_latent_continue``) writes the latent head with
+  a cone mask and follows the upstream's live x0 through
+  :class:`h3svc.continuity.X0Relay`, ``x0_lag`` steps behind -- the
+  data-parallel wavefront that lets chain segments share cards.
+
+The job runs in three model phases, never interleaved:
+
+1. **text** -- every rendered prompt (and its reference materials) is encoded in
+   one text-tower residency on the anchor card, then the tower is dropped. No
+   DiT is resident: the job keys its cache from checkpoint *stats*
+   (``ModelRuntime.identity``), because a pinned 22.7 GB tower beside an
+   already-pinned 18 GB DiT fails to pin and OOMs the next sampling pass;
+2. **VAE (materials)** -- every rendered segment's uploads are encoded in one
+   VAE residency, again without the DiT or the text tower; ``render_clip``
+   later hits the same process-wide latent cache;
+3. **DiT** -- every segment samples (cards hop between chains); no decode
+   worker runs, so a card never swaps between DiT streaming and VAE decode;
+4. **VAE (decode)** -- only after every segment has sampled do the decode
+   workers pop cards and decode; the pair is parked in host memory throughout.
+
+The coordinator consumes the decoded segments in timeline order and writes the
+MP4, so a slow early segment never stalls a fast later one from being encoded.
 
 「选择运行」 (``indices``) is the director's ``runSelectEnabled`` + ``runSelection``:
 only the checked segments sample, the timeline keeps every position, and an
@@ -43,6 +62,14 @@ run's sampled latent, or the cached one for an unchecked predecessor; a first-pa
 latent is never bound to a second pass (same discipline as the director).  When
 the predecessor's pass-2 latent is missing and a selected segment needs it, the
 run fails with that segment named instead of producing a hard cut in its place.
+
+一采+二采 with **two weight sets** (``second.model`` / ``second.loras`` differing
+from pass 1) runs as two phases inside one submission: every segment's pass 1
+first (latents into their positional slots, nothing decoded), then the pass-1
+checkpoints are handed back to the OS, then every segment's pass 2 from those
+slots with the pass-2 set.  The service holds one weight set at any moment, the
+pass-1 environment is never decoded for the deliverable, and the film is decoded
+and exported once.
 """
 
 from __future__ import annotations
@@ -54,17 +81,18 @@ import json
 import logging
 import shutil
 import threading
-import wave as wave_mod
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import torch
 
-from .. import diskcache, media
+from .. import diskcache, fingerprint, materials, media, seam
 from ..chain import POLICY_AUTO, ChainScheduler
 from ..continuity import (
     CONTINUITY_MODE_GUIDE,
     DEFAULT_X0_LAG,
+    X0_LAG_FINAL,
     X0Relay,
     build_context_anchors,
     build_continuation,
@@ -72,6 +100,8 @@ from ..continuity import (
     snap_context_frames,
 )
 from ..models.latent import align_frame_count, empty_latents
+from ..models.runtime import sol_vae
+from ..models.te_tokenizer import PromptTokenizer
 from ..models.upscaler import MODE_MEGAPIXELS, target_final_pixels
 from ..sampling import audio_scale, build_sigmas
 from ..util import atomic_write_json, monotonic
@@ -81,26 +111,46 @@ from .generate import (
     AUDIO_SAMPLE_RATE,
     MP4_NAME,
     WAV_NAME,
-    _cache_files,
     _link_or_copy,
+    _prepare_materials,
     _publish,
     decode_latents,
     effective_pass1,
     effective_pass2,
+    finalize_text,
     material_signature,
+    prepare_text_core,
     render_clip,
 )
 
 log = logging.getLogger(__name__)
 
+#: 11: per-step head refresh on the seam — ``continue`` now writes the
+#: upstream's newest x0 (step >= current) into its latent head every sampler
+#: step (director r315 ``H3MG_PREFIX_REFRESH``), so clips that froze the head on
+#: the cold-start snapshot are not interchangeable with new ones.
+#: 9: director parity for the seam — guide pins its anchors from the upstream's
+#: step-lag x0 (not its finished latent) and both modes pace every sampler step
+#: against the upstream's same-step publish (``bus.wait(prev, step)``). Old
+#: entries were rendered without the wavefront.
+#: 8: guide is anchors-only (it no longer stacks a latent-head continuation on
+#: top of the conditioning anchors).
 #: 6: 「选择运行」 — a subset run's timeline identity carries ``indices``; its
 #: clip covers only the checked segments, so it must not alias a full run.
 #: 5: per-request LoRA set — merged into the DiT host tensors, so cached
 #: segments are only interchangeable within one set.
-SERIES_CACHE_VERSION = 6
-MAX_SEGMENTS = 64
+#: 9: the director's audio post-chain — comfy VAEDecodeAudio level
+#: normalization on every decode plus the body-head ring mute in the segment
+#: clip; older cached clips carry raw (clipped, unmuted) audio.
+SERIES_CACHE_VERSION = 11
 BASE_PROGRESS = 8.0
 WORK_PROGRESS = 82.0
+
+#: cold-start takes (one per pinned segment) block up to the upstream's first
+#: step; they run on their own threads so the segment can build its card and
+#: DiT while it waits
+_COLD_START_POOL = ThreadPoolExecutor(max_workers=8,
+                                      thread_name_prefix="coldstart")
 
 #: per-segment deliverables in the job's output dir; the segment cache keeps the
 #: same two files so a warm run can skip both sampling and VAE decode
@@ -167,7 +217,10 @@ def build_plan(params: dict[str, Any]) -> dict[str, Any]:
             # unchecked segments keep their timeline position but never sample
             "render": picked is None or index in picked,
             "prompt": row["prompt"],
-            "seed": int(row["seed"]) if row.get("seed") is not None else base_seed + index,
+            # the director has ONE seed for the whole run (nodes/director.py
+            # hands ``int(seed)`` to every segment), so an unset segment seed
+            # must not drift per index or the chain diverges from segment 2 on.
+            "seed": int(row["seed"]) if row.get("seed") is not None else base_seed,
             "pinned": pinned,
             "trim_frames": geo["trim_frames"],
             "export_frames": geo["export_frames"],
@@ -196,6 +249,14 @@ def build_plan(params: dict[str, Any]) -> dict[str, Any]:
         # (``--lora``), the checkpoints block fingerprints whichever runs
         "loras": params.get("loras"),
         "attention_backend": params.get("attention_backend") or "",
+        # job-level text encoder (one context per segment, both passes share it)
+        "te_backend": params.get("te_backend") or "",
+        # the independent pass-2 model config (None / "" = follow pass 1)
+        "second_model": (params.get("second") or {}).get("model")
+                        or params.get("model") or "ref2va",
+        "second_loras": (params.get("second") or {}).get("loras"),
+        "second_attention_backend": (params.get("second") or {}).get("attention_backend") or "",
+        "vae": params.get("vae") or "sol",
         "pass1": pass1,
         "pass2": pass2,
         "upscale": params.get("upscale"),
@@ -229,6 +290,48 @@ def _digest(body: dict[str, Any]) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
+def _lora_pairs(value: Any) -> list[list[Any]]:
+    return [[Path(path).name, strength] for path, strength in (value or ())]
+
+
+def _pair_weights_differ(plan: dict[str, Any]) -> bool:
+    """Whether pass 2 of this plan names a different weight set than pass 1.
+
+    Same rule as the API's ``_pair_weights_differ`` and
+    ``slots._second_structure``: an absent ``second_loras`` follows pass 1, an
+    explicit list (including ``[]``) is a set of its own, and an
+    attention-kernel swap does not count.
+    """
+    if plan.get("upscale") is None:
+        return False
+    if (plan.get("second_model") or plan["model"]) != plan["model"]:
+        return True
+    loras2 = plan.get("second_loras")
+    return loras2 is not None and _lora_pairs(loras2) != _lora_pairs(plan["loras"])
+
+
+def second_plan_key(plan: dict[str, Any]) -> dict[str, Any]:
+    """The pass-2 model config, but only when a second pass runs with a
+    configuration that differs from pass 1.
+
+    ``{}`` keeps every existing cache / slot identity unchanged for the normal
+    run where both passes share one configuration (or only pass 1 runs).
+    """
+    if plan.get("upscale") is None:
+        return {}
+    model2 = plan.get("second_model") or plan["model"]
+    loras2 = plan.get("second_loras")
+    backend2 = plan.get("second_attention_backend") or ""
+    differs = (model2 != plan["model"]
+               or (loras2 is not None and _lora_pairs(loras2) != _lora_pairs(plan["loras"]))
+               or backend2 != (plan["attention_backend"] or ""))
+    if not differs:
+        return {}
+    out: dict[str, Any] = {"model": model2, "attention_backend": backend2,
+                           "loras": None if loras2 is None else _lora_pairs(loras2)}
+    return out
+
+
 def _segment_key(
     config,
     plan: dict[str, Any],
@@ -257,6 +360,7 @@ def _segment_key(
         "loras": [[Path(path).name, strength]
                   for path, strength in (plan["loras"] or [])],
         "attention_backend": plan["attention_backend"],
+        "te_backend": plan.get("te_backend") or "",
         "upscale": plan["upscale"],
         "pinned": spec["pinned"],
         "trim_frames": spec["trim_frames"],
@@ -285,6 +389,10 @@ def _segment_key(
         "dtype": dtype,
         "checkpoints": fingerprints,
     }
+    second = second_plan_key(plan)
+    if second:
+        # a pass-2 config that differs from pass 1 changes the deliverable
+        body["second"] = second
     if any(kf.get("mode") == "text" for kf in spec["keyframes"]):
         # text anchors are prompt time codes, so fps is part of their identity;
         # segments without them keep their historical key
@@ -307,17 +415,6 @@ def _selection_runs(specs: list[dict[str, Any]], needed: list[int]) -> list[list
         else:
             runs.append([index])
     return runs
-
-
-def _run_names(cache_dir: Path) -> list[str]:
-    """Extra run deliverables cached beside the job's clip (``run_02.*`` …)."""
-    names: list[str] = []
-    for path in sorted(cache_dir.glob("run_*.mp4")):
-        names.append(path.name)
-        wav = path.with_suffix(".wav")
-        if wav.is_file():
-            names.append(wav.name)
-    return names
 
 
 def resolve_pipeline_cards(
@@ -349,25 +446,6 @@ def _series_key(plan: dict[str, Any], segment_keys: list[str]) -> str:
 
 def _segment_dir(config, key: str) -> Path:
     return config.cache_dir / "segments" / key
-
-
-def _segment_clip(config, key: str) -> tuple[Path, Path] | None:
-    """The cached finished segment (mp4 + wav), or ``None`` when absent.
-
-    A segment cached by an older build has the latents but no clip; callers then
-    decode from ``final.pt`` and fill the clip afterwards, so the cache is
-    self-healing rather than invalidated.
-    """
-    if config.cache_max_bytes <= 0:
-        return None
-    root = _segment_dir(config, key)
-    clip, audio = root / SEGMENT_CLIP, root / SEGMENT_AUDIO
-    try:
-        if clip.stat().st_size > 0 and audio.stat().st_size > 0:
-            return clip, audio
-    except OSError:
-        pass
-    return None
 
 
 def _segment_meta(config, key: str) -> dict[str, Any]:
@@ -453,6 +531,10 @@ def _decode_segment(
     frame_count: int,
     progress=None,
     cancel=None,
+    tag: str = "",
+    vae: str = "video",
+    release_resident: bool = True,
+    park: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, dict[str, float]]:
     """Decode on the replica that was handed to the decode worker.
 
@@ -461,13 +543,25 @@ def _decode_segment(
     Pixels leave the card as 8-bit RGB: the writer needs uint8 anyway,
     and holding every segment's float frames would cost 4x the RAM while the
     ordered write waits for the prefix.
+
+    ``park=False`` (the unified tail pool) leaves the decoder resident so the
+    next segment on this card does not re-upload ~1.2 s of VAE weights; the
+    pool parks each card once when it ends.
     """
+    # a mid-chain decode hands the card straight back to sampling, so its
+    # resident block window must stay: re-streaming those blocks would cost
+    # every later forward on this card
+    if release_resident:
+        release = getattr(runtime, "release_dit_resident", None)
+        if release is not None:
+            release()
     bundle = runtime.vaes()
     # the cached latents live on CPU; the audio VAE does not move its input
     device = bundle.device
     frames, waveform, timings = decode_latents(
         ctx, bundle, latents["video"].to(device), latents["audio"].to(device),
-        frame_count=frame_count, progress=progress, cancel=cancel,
+        frame_count=frame_count, progress=progress, cancel=cancel, tag=tag,
+        vae=vae, park=park,
     )
     with torch.inference_mode():
         # decode_latents made these inside inference_mode: no in-place updates
@@ -476,7 +570,94 @@ def _decode_segment(
     return pixels, waveform, timings
 
 
+class _BandContext:
+    """A ``JobContext`` view that maps one phase's 0..100 onto a band.
+
+    A 一采+二采 job that needs two weight sets runs the whole first pass and
+    then the whole second pass in one submission; each phase has its own
+    start-to-finish percent, and the job bar still only moves forward.  Every
+    other attribute is the real context's (``log_line``, ``job``, ``config``,
+    ``output_dir``, ``check_cancelled`` …).
+    """
+
+    __slots__ = ("_base", "_lo", "_hi", "_label")
+
+    def __init__(self, base: JobContext, lo: float, hi: float, label: str) -> None:
+        self._base = base
+        self._lo = float(lo)
+        self._hi = float(hi)
+        self._label = label
+
+    def progress(self, percent: float, stage: str, message: str | None = None,
+                 **detail: Any) -> None:
+        pct = self._lo + (self._hi - self._lo) * max(
+            0.0, min(100.0, float(percent))) / 100.0
+        if message:
+            message = f"{self._label}：{message}"
+        detail.setdefault("pass", self._label)
+        self._base.progress(pct, stage, message, **detail)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._base, name)
+
+
 async def run_series(ctx: JobContext, params: dict[str, Any]) -> dict[str, Any]:
+    """Entry point: a pair run with two weight sets is split into two phases.
+
+    This service holds one weight set at a time, so ``second_stage='pair'``
+    whose pass-2 checkpoint / LoRA differs cannot interleave the two passes
+    inside one render.  It runs as 一采 for the whole film (latents to their
+    slots), then 二采 for the whole film from those slots -- one submission,
+    one weight set resident at any moment, one decode.  Everything else,
+    including a pair run on one weight set, is the single call below.
+    """
+    plan = build_plan(params)
+    if plan["upscale"] is not None and not plan["direct"] and _pair_weights_differ(plan):
+        return await _run_pair_in_two_phases(ctx, params, plan)
+    return await _run_series(ctx, params)
+
+
+async def _run_pair_in_two_phases(
+    ctx: JobContext, params: dict[str, Any], plan: dict[str, Any]
+) -> dict[str, Any]:
+    second = second_plan_key(plan) or {}
+    ctx.log_line(
+        "二采用另一套权重，改为一采+二采两阶段跑："
+        f"一采 {plan['model']} + {len(plan['loras'] or [])} LoRA → 二采 "
+        f"{second.get('model') or plan['model']} + "
+        f"{len(second.get('loras') or [])} LoRA；"
+        "两阶段之间释放上一套权重，整片只解一次码")
+    # Pass 1: every segment, nothing decoded. ``upscale`` is dropped and
+    # ``second_stage`` goes 'off': this phase must not read slots back (it is
+    # what fills them) and must not sample a second pass.
+    first = await _run_series(
+        _BandContext(ctx, 0.0, 50.0, "一采"),
+        {key: value for key, value in params.items() if key != "upscale"}
+        | {"second_stage": "off"},
+        pass1_only=True,
+    )
+    # Pass 2 is exactly 仅二采: every selected segment resamples from its
+    # pass-1 slot, so the only DiT this phase builds is the pass-2 set.  The
+    # encoded prompts carry over -- the text tower sees the same prompts.
+    result = await _run_series(
+        _BandContext(ctx, 50.0, 100.0, "二采"),
+        {**params, "second_stage": "direct"},
+        prepared_in=first.get("prepared"),
+        second_stage="pair",
+        prior_s=float((first.get("timings") or {}).get("total_s") or 0.0),
+    )
+    return result
+
+
+async def _run_series(
+    ctx: JobContext,
+    params: dict[str, Any],
+    *,
+    pass1_only: bool = False,
+    prepared_in: list[dict[str, Any] | None] | None = None,
+    second_stage: str | None = None,
+    prior_s: float = 0.0,
+) -> dict[str, Any]:
     plan = build_plan(params)
     config = ctx.config
     disk_cache = config.cache_max_bytes > 0
@@ -498,6 +679,19 @@ async def run_series(ctx: JobContext, params: dict[str, Any]) -> dict[str, Any]:
     cards = resolve_pipeline_cards(plan["cards"], all_cards, home)
     token = ctx.job["id"]
 
+    second = second_plan_key(plan)
+
+    # 仅二采 skips pass 1 entirely, so the only DiT this job builds is the
+    # pass-2 set: building the pass-1 bundle first would merge its LoRA, pin
+    # its 18 GB host copy until the job ends and then switch -- two weight
+    # sets touched in one job, which this service does not do.
+    if plan["direct"]:
+        build_model = plan["second_model"] or plan["model"]
+        build_loras = (plan["loras"] if plan["second_loras"] is None
+                       else plan["second_loras"])
+    else:
+        build_model, build_loras = plan["model"], plan["loras"]
+
     def pick_anchor() -> int | None:
         # ``home`` is this job's own card (the queue will not run another job
         # on it); any other card must be free and is then claimed for the job
@@ -517,23 +711,42 @@ async def run_series(ctx: JobContext, params: dict[str, Any]) -> dict[str, Any]:
         ctx.log_line(
             f"pipeline_cards: scheduling on replica(s) {cards} of {all_cards}")
 
-    def load():
-        return runtimes[anchor].get(
-            plan["model"],
-            on_stage=lambda message, fraction: ctx.progress(
-                1 + 6 * fraction, "load", message,
-                segment_total=total, segments_done=0, remaining_segments=total,
-                phase="load", stage_percent=round(100.0 * fraction, 2)),
-            should_cancel=ctx.check_cancelled,
-            loras=plan["loras"],
-        )
-
-    bundle = await manager.run_in_replica(anchor, load)
+    # Cache identity only: stat the checkpoints, do not read them. The prompt
+    # phase below needs its own 22.7 GB pinned tower, and co-residing it with an
+    # already-loaded 18 GB DiT is what produced ``pin_failures: 1`` and the
+    # second run's CUDA OOM. Every card builds its DiT when it actually samples
+    # (``render_clip`` -> ``runtime.get``), the director's phase order.
+    identity = await manager.run_in_replica(
+        anchor, lambda: runtimes[anchor].identity(plan["model"], plan["loras"]))
     ctx.check_cancelled()
-    fingerprints = dict(bundle.fingerprints)
+    fingerprints = dict(identity.fingerprints)
+    if second and (second["model"] != plan["model"]
+                   or second["loras"] != _lora_pairs(plan["loras"])):
+        # a different pass-2 DiT: its weights shape the deliverable too
+        identity2 = await manager.run_in_replica(
+            anchor,
+            lambda: runtimes[anchor].identity(
+                plan["second_model"],
+                plan["second_loras"] if plan["second_loras"] is not None else plan["loras"]),
+        )
+        fingerprints["dit_second"] = identity2.fingerprints["dit"]
+    if second:
+        reload = (second["model"] != plan["model"]
+                  or (second["loras"] is not None
+                      and second["loras"] != _lora_pairs(plan["loras"])))
+        ctx.log_line(
+            "second pass model config: "
+            f"{second['model']}"
+            + (f" + {len(second['loras'] or [])} LoRA" if second["loras"] is not None else "")
+            + (f" / {second['attention_backend']}" if second["attention_backend"] else "")
+            + (" (仅二采: only this weight set is loaded; pass 1 comes from the slots)"
+               if plan["direct"] else
+               " (attention kernel only, same weights, no reload)"
+               if not reload else
+               " (pass-2 weights; only reachable outside 'pair')"))
     if plan["upscale"] is not None:
         fingerprints["latent_upscaler"] = runtime.upscaler_fingerprint()
-    dtype = str(bundle.dit.dtype)
+    dtype = identity.dtype
 
     upstream: str | None = None
     segment_keys: list[str] = []
@@ -546,55 +759,16 @@ async def run_series(ctx: JobContext, params: dict[str, Any]) -> dict[str, Any]:
     # Positional pass-1 slots: a second-pass request that changed a prompt (so
     # every content key moved) can still start pass 2 from the previous render
     # of the same timeline position — the director's ``segment_slots`` + prev.
+    # Pass-1 latents are pass-2-weight independent, so they live under the
+    # pass-1 namespace; pass-2 slots (the only legal pins for a 仅二采 chain)
+    # carry the pass-2 weight set and get their own.
     slot_scope = slots.scope_digest(plan, params.get("scope"))
+    slot_scope2 = slots.scope_digest_pass2(plan, params.get("scope"))
     reuse_slots = plan["upscale"] is not None and disk_cache
+    # A run always renders: the whole-series result cache is written below (so
+    # 导出 can answer from it) but never probed here — clicking 运行 means
+    # re-sampling, and 导出 is the path that is allowed to reuse.
     cache_dir = config.cache_dir / "results" / series_key
-    if disk_cache:
-        # hold the lease across the probe and the copy: a sweep in another
-        # worker must not drop the entry between the two
-        with diskcache.lease(cache_dir):
-            cached = _cache_files(cache_dir)
-            # a hit must be able to answer segment exports too; without the
-            # per-segment clips, rebuild them from the cached latents below.
-            # Only the checked segments need one: an unchecked position never
-            # produces a clip in a 「选择运行」.
-            clips = {pos: _segment_clip(config, segment_keys[pos])
-                     for pos in needed}
-            missing = [pos for pos in needed if clips[pos] is None]
-            if cached is not None and missing:
-                ctx.log_line(
-                    f"series cache hit {series_key[:16]} lacks {len(missing)}/"
-                    f"{len(needed)} segment clip(s); rebuilding them for export",
-                    level="info")
-            if cached is not None and not missing:
-                ctx.log_line(f"series cache hit {series_key[:16]}", level="info")
-                out_dir = ctx.output_dir
-                _link_or_copy(cache_dir / MP4_NAME, out_dir / MP4_NAME)
-                _link_or_copy(cache_dir / WAV_NAME, out_dir / WAV_NAME)
-                # extra contiguous runs (a sparse selection); the first run is
-                # the job's clip and is already linked above
-                for name in _run_names(cache_dir):
-                    _link_or_copy(cache_dir / name, out_dir / name)
-                for pos in needed:
-                    spec, clip = specs[pos], clips[pos]
-                    mp4_name, wav_name = segment_clip_names(spec["index"])
-                    _link_or_copy(clip[0], out_dir / mp4_name)
-                    _link_or_copy(clip[1], out_dir / wav_name)
-                diskcache.touch(cache_dir)
-                frames_total = sum(spec["export_frames"] for spec in specs
-                                   if spec["render"])
-                with wave_mod.open(str(out_dir / WAV_NAME), "rb") as fh:
-                    audio_seconds = fh.getnframes() / fh.getframerate()
-                ctx.progress(100, "done", None, segment_total=total,
-                             segments_done=total, remaining_segments=0,
-                             phase="done", stage_percent=100.0)
-                return _series_result(ctx, plan, segment_keys, series_key, hit=True,
-                                      frames_total=frames_total, audio_seconds=audio_seconds,
-                                      output_size=_final_size(plan),
-                                      segments_meta=_cached_segments_meta(config, specs, segment_keys),
-                                      timings={"total_s": 0.0}, slot_scope=slot_scope,
-                                      runs=_selection_runs(specs, needed),
-                                      run_files=_run_names(cache_dir))
 
     scale = audio_scale(plan["shift_video"], plan["shift_audio"])
     # the continuation's x0 blends on the pass-1 schedule, explicit or the
@@ -608,6 +782,10 @@ async def run_series(ctx: JobContext, params: dict[str, Any]) -> dict[str, Any]:
     schedule2 = tuple(plan["pass2"]["sigmas"])
     started = monotonic()
 
+    lag = int(plan["x0_lag"])
+    if lag < 1:
+        # 只保留逐步骤波前（并行）：不进入「等成品」单卡串行臂
+        lag = DEFAULT_X0_LAG
     sched = ChainScheduler(
         manager,
         cards,
@@ -618,50 +796,44 @@ async def run_series(ctx: JobContext, params: dict[str, Any]) -> dict[str, Any]:
         weights=[float(spec["latents"]["frame_count"]) if spec["render"] else 0.0
                  for spec in specs],
         policy=POLICY_AUTO,
+        # 段间引导只走逐步骤波前（并行），链上多段可同时在多张卡上采
+        serial=False,
         should_cancel=ctx.check_cancelled,
         on_event=ctx.log_line,
     )
     sched.observe_all([spec["pinned"] for spec in specs])
     ctx.log_line(sched.describe())
 
-    lag = int(plan["x0_lag"])
     relays = [X0Relay(lag) for _ in range(total)]
     relays2 = [X0Relay(lag) for _ in range(total)] if plan["upscale"] is not None else None
 
     mode = plan["continuity_mode"]
     guide = bool(plan["enabled"]) and mode == CONTINUITY_MODE_GUIDE
-    # Guide mode pins the previous segment's *finished* latent, exactly like the
-    # director's ``prev_av``: pass 1 waits for the upstream's pass 1, pass 2 for
-    # its pass 2.  The live x0 relay stays for continue mode (引导+重绘).
-    pass1_ready = [threading.Event() for _ in range(total)]
-    pass1_latents: list[dict[str, Any] | None] = [None] * total
-    pass1_error: list[BaseException | None] = [None] * total
-    pass2_ready = [threading.Event() for _ in range(total)]
-    pass2_latents: list[dict[str, Any] | None] = [None] * total
-    pass2_error: list[BaseException | None] = [None] * total
-
-    def wait_latents(ready, latents, errors, index: int, label: str) -> dict[str, Any]:
-        while not ready[index].wait(0.2):
-            ctx.check_cancelled()
-        exc = errors[index]
-        if exc is not None:
-            raise RuntimeError(
-                f"{label}: upstream segment {index + 1} failed: {exc}") from exc
-        src = latents[index]
-        if src is None:
-            raise RuntimeError(
-                f"{label}: upstream segment {index + 1} produced no latents")
-        return src
-
-    def stamp_pass1(pos: int, video: torch.Tensor, audio: torch.Tensor) -> None:
-        pass1_latents[pos] = {"video": video, "audio": audio}
-        pass1_ready[pos].set()
+    # Both modes are the director's wavefront, built from the same relay:
+    # every sampler step waits for the upstream to have published
+    # ``step + lag - 1`` x0s (``bus.wait`` + ``H3MG_X0_STEP_LAG``), then takes
+    # the upstream's **newest** one (``x0_tap.take()``) -- for guide as
+    # conditioning anchors (``apply_motion_context``), for continue as the
+    # latent head + cone mask (``apply_latent_continue``).  ``x0_lag=成品``
+    # waits for the finished latent instead (``x0_tap.wait_final``), which is
+    # the bitwise-single-card arm; it serializes the chain by design.
+    lag_label = ("成品（等上游跑完，串行；与单卡逐位一致）"
+                 if lag == X0_LAG_FINAL else f"错开 {lag} 步")
+    ctx.log_line(
+        f"段间引导：guide（尾帧锚点，{lag_label} + 逐步波前）"
+        if guide else
+        f"段间引导：continue（锥形重绘，x0_lag={lag_label}, steps={int(plan['steps'])}，逐步波前）")
 
     progress_done = [0.0] * total
     last_pct = [BASE_PROGRESS]
     progress_lock = threading.Lock()
     # cards that rendered a segment: their upscalers are dropped when the job ends
     render_cards: set[int] = set()
+    # segments that hold a card and have not finished yet.  Its size is the
+    # job's real concurrency: three cards on one chain means three segments
+    # sampling at once, and reporting a single "current segment" here is what
+    # made a pipeline look serial on the 剧本台 cards.
+    active_segments: set[int] = set()
 
     # sampling -> decode handoff, per segment: the sampler publishes its final
     # latents here; decode workers wait for the event and take them exactly once
@@ -677,11 +849,19 @@ async def run_series(ctx: JobContext, params: dict[str, Any]) -> dict[str, Any]:
             # segments finish out of order; the job's percent must not walk back
             pct = max(last_pct[0], min(BASE_PROGRESS + WORK_PROGRESS, pct))
             last_pct[0] = pct
+            # snapshot under the lock: ``active`` is only mutated by run_segment
+            active = sorted(active_segments)
         ctx.progress(
             pct, f"seg {pos + 1}/{total} {stage}", message,
             segment=pos + 1, segment_total=total,
             segments_done=done, remaining_segments=total - done,
+            # ``segment`` is *this* report's segment, not "the" current one:
+            # several segments sample at once, so a reader that takes the max
+            # of this field latches onto whichever encode happened to run last.
+            active_segments=[p + 1 for p in active],
             phase=stage, stage_percent=round(100.0 * min(1.0, float(fraction)), 2),
+            # 剧本台的运行卡按这个字段显示「N 帧」（此前只有段号与步数）
+            frames_label=f"{int(specs[pos].get('export_frames') or 0)} 帧",
             **extra,
         )
 
@@ -706,7 +886,7 @@ async def run_series(ctx: JobContext, params: dict[str, Any]) -> dict[str, Any]:
         base = slots.load(config, slot_scope, slots.STAGE_PASS1, pos)
         final = base
         if base is not None and plan["upscale"] is not None:
-            final = slots.load(config, slot_scope, slots.STAGE_PASS2, pos)
+            final = slots.load(config, slot_scope2, slots.STAGE_PASS2, pos)
         if base is None or final is None:
             raise RuntimeError(
                 f"seg {pos + 1}: not selected by 「选择运行」 and has no cached "
@@ -728,7 +908,7 @@ async def run_series(ctx: JobContext, params: dict[str, Any]) -> dict[str, Any]:
         pair = _load_segment(config, spec["key"])
         if pair is not None:
             return pair[1], "cache"
-        return slots.load(config, slot_scope, slots.STAGE_PASS2, pos), "slot"
+        return slots.load(config, slot_scope2, slots.STAGE_PASS2, pos), "slot"
 
     async def reuse_unselected_direct(pos: int) -> dict[str, Any]:
         spec = specs[pos]
@@ -738,16 +918,13 @@ async def run_series(ctx: JobContext, params: dict[str, Any]) -> dict[str, Any]:
         if final is not None:
             if relays2 is not None:
                 relays2[pos].publish(final["video"], final["audio"])
-            pass2_latents[pos] = final
-            pass2_ready[pos].set()
             ctx.log_line(
                 f"{label}: not selected; its pass-2 latent feeds the pin ({source})")
-        else:
-            pass2_error[pos] = RuntimeError(
+        elif relays2 is not None:
+            relays2[pos].close(RuntimeError(
                 f"seg {pos + 1}: 仅二采 (second_stage='direct') needs this "
                 "segment's pass-2 latent to pin the next one, and none is cached; "
-                "include it in `indices`, or render it with second_stage='pair' first")
-            pass2_ready[pos].set()
+                "include it in `indices`, or render it with second_stage='pair' first"))
         if relays2 is not None:
             relays2[pos].close()
         progress_done[pos] = 1.0
@@ -767,9 +944,6 @@ async def run_series(ctx: JobContext, params: dict[str, Any]) -> dict[str, Any]:
         if relays2 is not None:
             relays2[pos].publish(final["video"], final["audio"])
             relays2[pos].close()
-        stamp_pass1(pos, base["video"], base["audio"])
-        pass2_latents[pos] = final
-        pass2_ready[pos].set()
         progress_done[pos] = 1.0
         if disk_cache:
             # keep the positional slots warm: a later subset run must be able
@@ -779,7 +953,7 @@ async def run_series(ctx: JobContext, params: dict[str, Any]) -> dict[str, Any]:
                 base["video"], base["audio"], {"key": spec["key"], "reused": True})
             if plan["upscale"] is not None:
                 await loop.run_in_executor(
-                    None, slots.store, config, slot_scope, slots.STAGE_PASS2, pos,
+                    None, slots.store, config, slot_scope2, slots.STAGE_PASS2, pos,
                     final["video"], final["audio"], {"key": spec["key"], "reused": True})
         await sched.skip(pos)
         ctx.log_line(f"{label}: not selected; filled from cached latents ({source})")
@@ -788,18 +962,25 @@ async def run_series(ctx: JobContext, params: dict[str, Any]) -> dict[str, Any]:
     async def run_segment(pos: int) -> dict[str, Any]:
         spec = specs[pos]
         label = f"seg {pos + 1}/{total}"
+        # task creation, i.e. before this segment has a card.  On a wavefront
+        # chain a segment can sit here for minutes waiting on its predecessor,
+        # so anything measured from this point is *not* how long the card
+        # worked -- reporting it as "rendered in" made three cards running in
+        # parallel read as a serial staircase.
         marker = monotonic()
+        card_marker = 0.0
         card: int | None = None
         error: BaseException | None = None
         try:
             if not spec["render"]:
                 return await reuse_unselected(pos)
-            hit = _load_segment(config, spec["key"])
+            # A run always samples. The segment cache below is written, never
+            # read here: 导出 is the path that answers from it.
             # ★ 位置回退：内容键（含 prompt / 上游键）变了，但同一个段位上一次
             #   跑过二采 ⇒ 直接拿它的一采 latent，只跑二采。只在本次请求真的
             #   要二采（upscale 非空）时读，普通重跑依旧完整采一采。
             slot_base = None
-            if hit is None and reuse_slots:
+            if reuse_slots:
                 slot_base = slots.load(config, slot_scope, slots.STAGE_PASS1, pos)
                 if slot_base is not None:
                     ctx.log_line(
@@ -810,7 +991,7 @@ async def run_series(ctx: JobContext, params: dict[str, Any]) -> dict[str, Any]:
                     # continuation would otherwise wait on an empty relay
                     relays[pos].publish(slot_base["video"], slot_base["audio"])
                     relays[pos].close()
-            if hit is None and plan["direct"]:
+            if plan["direct"]:
                 if slot_base is None:
                     raise RuntimeError(
                         f"{label}: second_stage='direct' (仅二采) resamples from this "
@@ -822,53 +1003,72 @@ async def run_series(ctx: JobContext, params: dict[str, Any]) -> dict[str, Any]:
                         f"{label}: cached pass-1 latent {tuple(slot_base['video'].shape)} "
                         f"does not fit this segment's {want}; its frame budget changed "
                         "-- render it with second_stage='pair' first")
+            # ★ Cold start — the snapshot is *taken* the moment the upstream
+            #   publishes its first x0, exactly like the director's
+            #   ``runner.replicate`` ("it holds no card while waiting"), so the
+            #   take runs on its own thread from segment start.  The card and
+            #   the DiT are then built while this segment waits, and the
+            #   factories below only join the already-taken snapshot.  Taking it
+            #   later (inside ``render_clip``, after this segment waited for a
+            #   card) let a card-starved segment arrive when the upstream had
+            #   already published step 2; the join would then pin a fresher x0
+            #   than the director's and the segment could never be bit-equal
+            #   (measured: seg4->seg5).
+            join_fut = None
+            if spec["pinned"] and pos > 0 and slot_base is None:
+                def _take_join() -> tuple[Any, int]:
+                    # the relay's wait is a blocking Condition wait -- it must
+                    # not run on the event loop (it would starve the HTTP
+                    # server while the upstream is still on its first step)
+                    snap, step = relays[pos - 1].wait_step(
+                        1, should_cancel=ctx.check_cancelled)
+                    if snap is None:
+                        raise RuntimeError(
+                            f"{label}: upstream published no x0 for the join")
+                    ctx.log_line(
+                        f"{label}: cold-start x0 pinned at segment start "
+                        f"(barrier=1, upstream publishes={step})")
+                    return snap, step
+                join_fut = _COLD_START_POOL.submit(_take_join)
+
+            def join_x0() -> torch.Tensor:
+                if join_fut is None:
+                    raise RuntimeError(f"{label}: this segment has no upstream x0")
+                return join_fut.result()[0]
+
             card = await sched.acquire(pos)
             render_cards.add(card)
-            if hit is not None:
-                base, final = hit
-                clip = _segment_clip(config, spec["key"])
-                ctx.log_line(
-                    f"{label}: cache hit {spec['key'][:16]}"
-                    + (" (finished clip)" if clip is not None else " (latents only)"),
-                    level="info",
-                )
-                # 命中也要刷新槽位：LRU 可能清掉槽位而段缓存还在
-                await loop.run_in_executor(
-                    None, slots.store, config, slot_scope, slots.STAGE_PASS1, pos,
-                    base["video"], base["audio"], {"key": spec["key"], "hit": True})
-                await loop.run_in_executor(
-                    None, slots.store, config, slot_scope, slots.STAGE_PASS2, pos,
-                    final["video"], final["audio"], {"key": spec["key"], "hit": True})
-                relays[pos].publish(base["video"], base["audio"])
-                relays[pos].close()
-                if relays2 is not None:
-                    relays2[pos].publish(final["video"], final["audio"])
-                    relays2[pos].close()
-                stamp_pass1(pos, base["video"], base["audio"])
-                pass2_latents[pos] = final
-                pass2_ready[pos].set()
-                progress_done[pos] = 1.0
-                sampled[pos] = {"final": None if clip is not None else final,
-                                "hit": True, "card": card, "clip": clip,
-                                "meta": _segment_meta(config, spec["key"]) if clip else {},
-                                "timings": {"cache_load_s": round(monotonic() - marker, 3)}}
-                sampled_evt[pos].set()
-                return {"index": pos, "hit": True, "card": card}
+            card_marker = monotonic()
+            with progress_lock:
+                active_segments.add(pos)
 
             def make_continuation(latents, noise_video):
+                # continue only: the latent head + cone mask from the upstream's
+                # live x0.  Guide is anchors-only -- the director never runs the
+                # keyframe channel and the latent-head redraw together (r306:
+                # two writers over one token range = ghosting / softness).
                 if not spec["pinned"] or pos == 0 or guide:
                     return None
                 upstream_relay = relays[pos - 1]
-                # the relay's first x0 is the prefix; sampling publishes step 1
-                # before the downstream's step 1 asks for it
-                snap = upstream_relay.wait(1, should_cancel=ctx.check_cancelled)
-                if snap is None:
-                    raise RuntimeError(f"{label}: upstream published no x0 for the join")
-                return build_continuation(
+                # the cold start took it at segment start (see ``run_segment``);
+                # blocking for it here would let the card wait move the take
+                # onto a later upstream step than the director's
+                snap = join_x0()
+                # The director's wavefront bus carries the sampler-side x0, whose
+                # audio stream is ``audio_scale`` times the saved latent; it writes
+                # that straight into ``latent["samples"]`` and ComfyUI's
+                # ``process_latent_in`` scales it once more.  Our relay publishes
+                # the saved-latent value, so apply the one scale here: the head then
+                # injects and pins exactly like the director's (verified to the last
+                # bit on the seg1/seg2 pair).
+                fingerprint.mark(
+                    ctx.log_line, "continuation.prefix", f"seg{pos + 1}",
+                    prev_video=snap[0], prev_audio=snap[1] * scale)
+                continuation = build_continuation(
                     target_video=latents["video"],
                     target_audio=latents["audio"],
                     prev_video=snap[0],
-                    prev_audio=snap[1],
+                    prev_audio=snap[1] * scale,
                     noise_video=noise_video,
                     prefix_frames=spec["context_frames"],
                     audio_prefix_frames=plan["audio_context_frames"],
@@ -878,24 +1078,34 @@ async def run_series(ctx: JobContext, params: dict[str, Any]) -> dict[str, Any]:
                     write_head=plan["write_head"],
                     relay=upstream_relay,
                 )
+                raw_audio, _ = continuation.audio_masks()
+                fingerprint.mark(
+                    ctx.log_line, "continuation.head", f"seg{pos + 1}",
+                    head=continuation.video_prefix(),
+                    audio_head=continuation.latent_audio[:, :, :, : continuation.audio_ticks],
+                    audio_mask=raw_audio)
+                return continuation
 
             def make_context(latents):
-                # 尾帧引导: the upstream's finished pass-1 latent becomes this
-                # segment's conditioning head (director ``apply_motion_context``)
+                # 尾帧引导 (director ``apply_motion_context``): the upstream's
+                # step-``lag`` x0 supplies the conditioning anchors; the relay is
+                # handed back so every forward also waits for the upstream's
+                # same step (``bus.wait``) instead of running ahead serially.
                 if not guide or not spec["pinned"] or pos == 0:
                     return None
-                src = wait_latents(pass1_ready, pass1_latents, pass1_error,
-                                   pos - 1, label)
-                return build_context_anchors(
-                    prev_video=src["video"],
-                    prev_audio=src["audio"],
+                upstream_relay = relays[pos - 1]
+                # same cold-start snapshot the latent-head channel would use
+                snap = join_x0()
+                anchors, audio_ref = build_context_anchors(
+                    prev_video=snap[0],
+                    prev_audio=snap[1],
                     prefix_frames=spec["context_frames"],
                     audio_prefix_frames=plan["audio_context_frames"],
                     audio_scale_value=scale,
                 )
+                return anchors, audio_ref, upstream_relay
 
             def publish_step(step, video_x0, audio_x0):
-                # sample_av stamps the step; the relay only keeps the latest x0
                 relays[pos].publish(video_x0, audio_x0)
 
             def publish_step2(step, video_x0, audio_x0):
@@ -912,16 +1122,19 @@ async def run_series(ctx: JobContext, params: dict[str, Any]) -> dict[str, Any]:
                         return plain_guide
 
                     def guide_factory(video_up, audio_in, noise_v, noise_a):
-                        src = wait_latents(pass2_ready, pass2_latents, pass2_error,
-                                           pos - 1, f"{label} pass 2")
+                        upstream_relay = relays2[pos - 1]
+                        snap = upstream_relay.wait(1, should_cancel=ctx.check_cancelled)
+                        if snap is None:
+                            raise RuntimeError(
+                                f"{label}: upstream published no pass-2 x0")
                         anchors, audio_ref = build_context_anchors(
-                            prev_video=src["video"],
-                            prev_audio=src["audio"],
+                            prev_video=snap[0],
+                            prev_audio=snap[1],
                             prefix_frames=spec["context_frames"],
                             audio_prefix_frames=plan["audio_context_frames"],
                             audio_scale_value=scale2,
                         )
-                        return None, publish_step2, (anchors, audio_ref)
+                        return None, publish_step2, (anchors, audio_ref, upstream_relay)
 
                     return guide_factory
                 if not spec["pinned"] or pos == 0:
@@ -941,7 +1154,8 @@ async def run_series(ctx: JobContext, params: dict[str, Any]) -> dict[str, Any]:
                         target_video=video_up,
                         target_audio=audio_in,
                         prev_video=snap[0],
-                        prev_audio=snap[1],
+                        # same bus-unit convention as the pass-1 join (see above)
+                        prev_audio=snap[1] * scale2,
                         noise_video=noise_v,
                         prefix_frames=spec["context_frames"],
                         audio_prefix_frames=plan["audio_context_frames"],
@@ -954,6 +1168,19 @@ async def run_series(ctx: JobContext, params: dict[str, Any]) -> dict[str, Any]:
                     return cont, publish_step2, None
 
                 return factory
+
+            # ★ 导演台 wait_final 的时机：一采一收工就放成品快照，而不是等
+            #   二采也跑完。``make_second`` 返回的工厂只在一采结束、二采开始
+            #   前被调用（generate.py），二采的 x0 只写 ``relays2``，所以快照
+            #   内容仍是一采成品，逐位不变；下游一采因此能与本段二采并行
+            #   （导演台正是这样重叠的）。
+            made_second = make_second()
+            if made_second is None:
+                second_pass_call = None
+            else:
+                def second_pass_call(video_up, audio_in, noise_v, noise_a):
+                    relays[pos].close()
+                    return made_second(video_up, audio_in, noise_v, noise_a)
 
             rendered = await manager.run_in_replica(
                 card, render_clip, ctx, runtimes[card],
@@ -970,6 +1197,9 @@ async def run_series(ctx: JobContext, params: dict[str, Any]) -> dict[str, Any]:
                 guidance=plan["guidance"],
                 loras=plan["loras"],
                 attention_backend=plan["attention_backend"],
+                second_model=plan["second_model"],
+                second_loras=plan["second_loras"],
+                second_attention_backend=plan["second_attention_backend"],
                 upscale=plan["upscale"],
                 base_latents=slot_base,
                 keyframes=spec["keyframes"],
@@ -983,89 +1213,434 @@ async def run_series(ctx: JobContext, params: dict[str, Any]) -> dict[str, Any]:
                 keyframe_offset=spec["trim_frames"],
                 fps=plan["fps"],
                 material_cache=runtimes[card].material_cache,
+                prepared_text=prepared[pos],
                 continuation_factory=make_continuation,
                 context_factory=make_context,
-                on_pass1=lambda video, audio: stamp_pass1(pos, video, audio),
                 publish=publish_step,
-                second_pass=make_second(),
+                second_pass=second_pass_call,
                 progress=lambda fraction, stage, message, **extra: report(
                     pos, fraction, stage, message, **extra),
                 cancel=ctx.check_cancelled,
                 need_frames=False,
+                tag=f"seg{pos + 1}",
             )
-            # every step is published; downstream waits from here on return the
-            # finished latent instead of blocking (X0Relay: latest wins once closed)
+            # one snapshot per segment, like director `x0_tap.publish`. With a
+            # second pass the snapshot was already released when that pass
+            # began (director wait_final); close() is idempotent, so this still
+            # covers the no-upscale path and wakes a consumer still blocked on
+            # the barrier -- a late `wait` takes the newest snapshot, no polling
             relays[pos].close()
             if relays2 is not None:
                 relays2[pos].close()
 
+            device = getattr(runtimes[card], "device", None)
+            if device is not None and torch.cuda.is_available():
+                peak = torch.cuda.max_memory_allocated(device) / (1 << 30)
+                free, _total = torch.cuda.mem_get_info(device)
+                ctx.log_line(
+                    f"{label}: peak VRAM {peak:.2f}GB on card {card}, "
+                    f"{free / (1 << 30):.2f}GB free now")
+                torch.cuda.reset_peak_memory_stats(device)
+
             base = _latent_pair(rendered["base_video"], rendered["base_audio"])
             final = _latent_pair(rendered["video"], rendered["audio"])
-            if not pass1_ready[pos].is_set():
-                stamp_pass1(pos, base["video"], base["audio"])
-            pass2_latents[pos] = final
-            pass2_ready[pos].set()
             timings = dict(rendered["timings"])
             timings["total_s"] = round(monotonic() - marker, 3)
+            # how long this segment actually held a card; the difference to
+            # total_s is wavefront queue time, reported instead of hidden
+            timings["card_s"] = round(monotonic() - card_marker, 3)
+            timings["queue_s"] = round(card_marker - marker, 3)
             await loop.run_in_executor(
                 None, slots.store, config, slot_scope, slots.STAGE_PASS1, pos,
                 base["video"], base["audio"],
                 {"key": spec["key"], "hit": False, "slot": slot_base is not None})
-            await loop.run_in_executor(
-                None, slots.store, config, slot_scope, slots.STAGE_PASS2, pos,
-                final["video"], final["audio"],
-                {"key": spec["key"], "hit": False, "slot": slot_base is not None})
-            await loop.run_in_executor(None, _save_segment, config, spec["key"], base, final, {
-                "index": spec["index"],
-                "prompt_chars": len(spec["prompt"]),
-                "seed": spec["seed"],
-                "pinned": spec["pinned"],
-                "trim_frames": spec["trim_frames"],
-                "sample_frames": spec["latents"]["frame_count"],
-                "export_frames": spec["export_frames"],
-                "keyframes": len(spec["keyframes"]),
-                "references": len(spec["references"]),
-                "videos": len(spec["videos"]),
-                "audios": len(spec["audios"]),
-                "reference_drops": spec["reference_drops"],
-                "materials": rendered.get("materials") or {},
-                "upscale": rendered["upscale"],
-                "timings": timings,
-            })
+            if plan["upscale"] is not None:
+                # a pass-2 slot is a pass-2 latent. A request that only runs
+                # pass 1 (no upscale) has none to store -- writing its pass-1
+                # latent here would let a later 仅二采 pin from a first pass.
+                await loop.run_in_executor(
+                    None, slots.store, config, slot_scope2, slots.STAGE_PASS2, pos,
+                    final["video"], final["audio"],
+                    {"key": spec["key"], "hit": False, "slot": slot_base is not None})
+            if not pass1_only:
+                # the pass-1 phase of a two-weight-set pair exists to fill the
+                # pass-1 slots and writes no pair-shaped content entry
+                await loop.run_in_executor(None, _save_segment, config, spec["key"], base, final, {
+                    "index": spec["index"],
+                    "vae": plan["vae"],
+                    "prompt_chars": len(spec["prompt"]),
+                    "seed": spec["seed"],
+                    "pinned": spec["pinned"],
+                    "trim_frames": spec["trim_frames"],
+                    "sample_frames": spec["latents"]["frame_count"],
+                    "export_frames": spec["export_frames"],
+                    "keyframes": len(spec["keyframes"]),
+                    "references": len(spec["references"]),
+                    "videos": len(spec["videos"]),
+                    "audios": len(spec["audios"]),
+                    "reference_drops": spec["reference_drops"],
+                    "materials": rendered.get("materials") or {},
+                    "upscale": rendered["upscale"],
+                    "timings": timings,
+                })
             progress_done[pos] = 1.0
-            ctx.log_line(f"{label}: rendered in {timings['total_s']:.1f}s on card {card}")
-            sampled[pos] = {"final": final, "hit": False, "card": card,
+            # card_s is the honest per-card number; total_s also contains the
+            # wait for the upstream segment, which is why the six of them form
+            # a staircase even when all three cards run at once
+            ctx.log_line(
+                f"{label}: rendered in {timings['card_s']:.1f}s on card {card} "
+                f"(queued {timings['queue_s']:.1f}s for the card, "
+                f"{timings['total_s']:.1f}s since the segment task was created)")
+            sampled[pos] = {"final": final, "card": card,
                             "slot": slot_base is not None, "timings": timings}
             sampled_evt[pos].set()
-            return {"index": pos, "hit": False, "card": card}
+            return {"index": pos, "card": card}
         except BaseException as exc:  # relays must not strand downstream segments
             error = exc
             raise
         finally:
+            # a downstream segment blocks on the relay, so closing it with the
+            # failure is what wakes that waiter with the real cause
             close_relays(pos, error)
-            # guide-mode downstream blocks on these latches; a failure must
-            # wake it with the cause instead of leaving it spinning
-            if not pass1_ready[pos].is_set():
-                pass1_error[pos] = error or RuntimeError(
-                    "segment ended without pass-1 latents")
-                pass1_ready[pos].set()
-            if not pass2_ready[pos].is_set():
-                pass2_error[pos] = error or RuntimeError(
-                    "segment ended without pass-2 latents")
-                pass2_ready[pos].set()
             if card is not None:
+                with progress_lock:
+                    active_segments.discard(pos)
                 try:
                     await sched.release(pos)
                 except asyncio.CancelledError:
                     pass
 
+    # ---- prompt phase: ONE pinned text tower, one encode stream per card -----
+    # Every rendered segment's prompt is encoded before any card starts
+    # sampling. The 22.7 GB tower is read from disk exactly once: the anchor's
+    # streamer pins the host copy, and the other pipeline cards build their own
+    # tower shells that adopt those pinned pointers (no second disk read, no
+    # second 25 GB host copy). The anchor reads the layers on a background
+    # thread and every card starts encoding immediately, so the read overlaps
+    # the encodes instead of being a 60 s prefix; a card that needs a layer the
+    # reader has not reached yet claims that read itself and its peers adopt the
+    # result, so all three cards work on the same picture of the tower. Per-
+    # prompt numerics do not depend on the card -- the same checkpoint, the same
+    # kernels.
+    prepared: list[dict[str, Any] | None] = [None] * total
+    #: background DiT preparation started once the tower is host-resident
+    prewarm: asyncio.Future | None = None
+    prewarm_started = 0.0
+    #: cards this job claimed for its prompt encodes; they stay reserved for the
+    #: job, so the DiT merge may use them as PCIe lanes
+    prompt_cards: list[int] = []
+
+    def _claim_prompt_cards() -> list[int]:
+        claimed = [anchor]
+        for card in cards:
+            if card in claimed:
+                continue
+            if manager.replica_available(card, token) and manager.claim_replica(card, token):
+                claimed.append(card)
+        return claimed
+
+    def _start_dit_preparations() -> None:
+        """Start the background host read for the set this phase samples."""
+        nonlocal prewarm, prewarm_started
+        # the pass-2 phase reuses the pass-1 prompt encodes but still builds
+        # its own DiT: same background prewarm, then the merge below overlaps
+        # the materials phase
+        prewarm_started = monotonic()
+        prewarm = asyncio.ensure_future(loop.run_in_executor(
+            None, manager.prewarm_dit, anchor, build_model, build_loras,
+            ctx.check_cancelled))
+        prewarm.add_done_callback(
+            lambda f: None if f.cancelled() else f.exception())
+
+    async def _encode_prompts() -> tuple[int, float]:
+        # every checked position is re-sampled, so every one of them needs a
+        # prompt: the segment cache is never consulted for a run
+        pending = list(needed)
+        if not pending:
+            return 0, 0.0
+        marker = monotonic()
+        te_cards = _claim_prompt_cards()
+        prompt_cards[:] = te_cards
+        ctx.log_line(
+            f"prompt phase: {len(pending)} segment(s) across {len(te_cards)} card(s) "
+            f"{te_cards} from one pinned text-tower host copy")
+        anchor_encoder: Any = None
+
+        def _build_anchor() -> None:
+            nonlocal anchor_encoder
+            anchor_encoder = runtimes[anchor].build_text(
+                on_stage=lambda message, fraction: ctx.progress(
+                    1 + 4 * fraction, "encode_text", message,
+                    segment_total=total, segments_done=0, remaining_segments=total,
+                    phase="encode_text", stage_percent=round(100.0 * fraction, 2)),
+                should_cancel=ctx.check_cancelled,
+                backend=plan.get("te_backend") or None,
+            )
+
+        def _worker(card: int, positions: list[int]) -> Callable[[], None]:
+            def run() -> None:
+                runtime = runtimes[card]
+                ctx.log_line(f"seg {','.join(str(pos + 1) for pos in positions)}: "
+                             f"text encode starts on card {card}")
+                if card == anchor:
+                    encoder = anchor_encoder
+                else:
+                    # shell only: the pinned host layers come from the anchor
+                    encoder = runtime.build_text(should_cancel=ctx.check_cancelled,
+                                                 donor=anchor_encoder,
+                                                 backend=plan.get("te_backend") or None)
+                try:
+                    tokenizer = PromptTokenizer(config.tokenizer_dir)
+                    encoded_at = monotonic()
+                    cores: list[tuple[int, dict[str, Any]]] = []
+                    for pos in positions:
+                        ctx.check_cancelled()
+                        spec = specs[pos]
+                        cores.append((pos, prepare_text_core(
+                            ctx, runtime,
+                            prompt=spec["prompt"],
+                            latents=spec["latents"],
+                            tokenizer=tokenizer,
+                            references=spec["references"],
+                            videos=spec["videos"],
+                            audios=spec["audios"],
+                            keyframes=spec["keyframes"],
+                            ref_image_size=plan["ref_image_size"],
+                            keyframe_offset=spec["trim_frames"],
+                            fps=plan["fps"],
+                            encoder=encoder,
+                            progress=lambda fraction, stage, message, pos=pos: report(
+                                pos, 0.02 + 0.20 * fraction, stage, message),
+                            cancel=ctx.check_cancelled,
+                        )))
+                    # one pass over the text tower for every prompt on this card:
+                    # the ~466 MB/layer stream is paid once, not once per prompt
+                    contexts = encoder.encode_prompt_batch([
+                        {"ids": core["ids"], "spans": core["spans"],
+                         "features": core["features"]}
+                        for _pos, core in cores])
+                    for (pos, core), context in zip(cores, contexts):
+                        prepared[pos] = finalize_text(ctx, core, context,
+                                                      tag=f"seg{pos + 1}")
+                        report(pos, 0.22, "encode_text", "prompt encoded")
+                        ctx.log_line(
+                            f"seg {pos + 1}/{total}: prompt encoded in "
+                            f"{monotonic() - encoded_at:.1f}s (card {card})")
+                finally:
+                    # the anchor owns the one pinned host copy every other card
+                    # adopts from as it reads ahead; dropping it here would
+                    # strand a slower card mid-tower, so it goes at the join.
+                    # The pool only detaches here; the pinned pages go back to
+                    # the OS at sampling start (``flush_text_hosts``).
+                    if card != anchor:
+                        runtime.drop_text()
+            return run
+
+        # contiguous slices keep segments that share uploaded references on the
+        # same card, so the process-wide vision cache answers the repeats
+        per_card: list[list[int]] = [[] for _ in te_cards]
+        for index, pos in enumerate(pending):
+            per_card[index * len(te_cards) // len(pending)].append(pos)
+        try:
+            await manager.run_in_replica(anchor, _build_anchor)
+            # the tower owns the host copy now, so the DiT shell + block read
+            # (pageable, no card, no pin, no merge) can run on a background
+            # thread instead of on the sampling build's critical path
+            #
+            # direct skips pass 1, so the first DiT every card loads is the
+            # pass-2 set; prewarming the pass-1 one would read 18 GB for nothing
+            _start_dit_preparations()
+            results = await asyncio.gather(
+                *(manager.run_in_replica(card, _worker(card, positions))
+                  for card, positions in zip(te_cards, per_card) if positions),
+                return_exceptions=True)
+            for result in results:
+                if isinstance(result, BaseException):
+                    raise result
+        finally:
+            # replica workers detach their own shells; the anchor's pinned copy
+            # is the last one out, and this also catches the phase failing
+            # before (or without) the anchor's worker ever running. The pool
+            # only detaches; the host pages go back at sampling start.
+            runtimes[anchor].drop_text()
+        return len(pending), monotonic() - marker
+
+    if prepared_in is not None:
+        # 二采 phase of a two-weight-set pair: the prompts were encoded against
+        # the same text tower in the pass-1 phase, and ``context`` is a CPU
+        # tensor, so it carries over as-is.  Build this phase's DiT set in the
+        # background while the materials phase runs, exactly like the encode
+        # path does.
+        prepared[:] = prepared_in
+        prepared_count, prompt_s = len(needed), 0.0
+        prompt_cards[:] = _claim_prompt_cards()
+        ctx.log_line(
+            f"prompt phase: reusing {prepared_count} prompt encode(s) from the "
+            "first phase (same text tower, no re-encode)")
+        _start_dit_preparations()
+    else:
+        prepared_count, prompt_s = await _encode_prompts()
+    if prepared_count and prepared_in is None:
+        ctx.log_line(
+            f"prompt phase: {prepared_count} prompt(s) ready in {prompt_s:.1f}s "
+            f"({prompt_s / prepared_count:.1f}s each)")
+    if prewarm is not None:
+        span = monotonic() - prewarm_started
+        try:
+            waited_at = monotonic()
+            await prewarm
+            waited = monotonic() - waited_at
+            ctx.log_line(
+                f"DiT prewarm: replica shell(s) + anchor host read ready in {span:.1f}s "
+                f"({waited:.1f}s waited at the join; no card, no pin, no merge)")
+        except BaseException as exc:
+            manager.drop_prewarm()
+            ctx.check_cancelled()
+            ctx.log_line(
+                f"DiT prewarm failed ({exc!r}); the DiT build will read blocks normally")
+        prewarm = None
+
+    # ---- DiT build overlapped with the VAE materials phase -------------------
+    # The anchor's 18 GB LoRA merge is PCIe-bound (the block read itself was
+    # prewarmed during the prompt encodes), while the materials phase is one
+    # VAE residency on the anchor card. Starting the merge now keeps it off the
+    # sampling critical path. Every block is merged on exactly one lane card
+    # with the same elementwise math, so which card merges it does not change a
+    # bit; the owners' `get` later returns this bundle without rebuilding.
+    dit_build: asyncio.Future | None = None
+    dit_build_started = monotonic()
+    if prepared_count and prompt_cards:
+        try:
+            dit_build = asyncio.ensure_future(loop.run_in_executor(
+                None, lambda: runtimes[anchor].get(
+                    build_model,
+                    should_cancel=ctx.check_cancelled,
+                    loras=build_loras,
+                    merge_devices=[runtimes[card].device for card in prompt_cards])))
+            # the segment path retries the build and surfaces the real error
+            dit_build.add_done_callback(
+                lambda f: None if f.cancelled() else f.exception())
+        except Exception:
+            log.exception("could not start the DiT build off the critical path")
+            dit_build = None
+
+    # ---- materials phase: ONE VAE residency for every rendered segment ------
+    # The director encodes a segment's uploads before its DiT forward; here that
+    # used to happen per card, interleaved with sampling. Encode them all now
+    # with only the VAE pair resident (the text tower is dropped, no DiT), and
+    # ``render_clip``'s own calls hit the process-wide latent cache -- same
+    # content hash, canvas and encoder tag -- so no card repeats the work.
+    def _encode_materials() -> tuple[int, float]:
+        todo = [pos for pos in needed
+                if any(specs[pos][key]
+                       for key in ("references", "videos", "audios", "keyframes"))]
+        if not todo:
+            return 0, 0.0
+        marker = monotonic()
+        anchor_runtime = runtimes[anchor]
+        bundle = anchor_runtime.vaes()
+        cache_tag = (bundle.fingerprints.get("video_vae", {}).get("mtime_ns"),
+                     str(bundle.video_vae.dtype))
+        cache = anchor_runtime.material_cache
+        encoded_total = 0
+        for pos in todo:
+            ctx.check_cancelled()
+            spec = specs[pos]
+            latents = spec["latents"]
+            width, height = int(latents["width"]), int(latents["height"])
+            prep = _prepare_materials(
+                config, prompt=spec["prompt"], references=spec["references"],
+                videos=spec["videos"], audios=spec["audios"],
+                keyframes=spec["keyframes"], width=width, height=height,
+                frame_count=int(latents["frame_count"]),
+                audio_t=int(latents["audio_t"]),
+                ref_image_size=plan["ref_image_size"],
+                keyframe_offset=spec["trim_frames"], fps=plan["fps"],
+                progress=lambda fraction, stage, message, pos=pos: report(
+                    pos, 0.18 + 0.04 * fraction, "encode_materials", message),
+                cancel=ctx.check_cancelled,
+            )
+            if not prep["prepped"]:
+                continue
+            encoded = materials.encode_references(
+                bundle.video_vae, prep["ref_blocks"],
+                canvas_width=width, canvas_height=height,
+                ref_image_size=plan["ref_image_size"],
+                cache=cache, cache_tag=cache_tag,
+                disk=prep["ref_store"], disk_tag=prep["disk_tag"],
+            )
+            encoded += materials.encode_reference_videos(
+                bundle.video_vae, bundle.audio_vae, prep["video_blocks"],
+                cache=cache, cache_tag=cache_tag,
+            )
+            encoded += materials.encode_reference_audios(
+                bundle.audio_vae, prep["audio_blocks"], device=bundle.device,
+                cache=cache, cache_tag=cache_tag,
+            )
+            encoded += materials.encode_keyframes(
+                bundle.video_vae, bundle.audio_vae, prep["anchors"],
+                canvas_width=width, canvas_height=height,
+                cache=cache, cache_tag=cache_tag,
+                disk=prep["ref_store"], disk_tag=prep["disk_tag"],
+            )
+            encoded_total += encoded
+            report(pos, 0.22, "encode_materials",
+                   f"materials encoded ({encoded} new latent(s))")
+        return encoded_total, monotonic() - marker
+
+    materials_count, materials_s = await manager.run_in_replica(
+        anchor, _encode_materials)
+    if materials_count:
+        ctx.log_line(
+            f"materials phase: {materials_count} latent(s) encoded in one VAE "
+            f"residency in {materials_s:.1f}s (no text tower, no DiT)")
+    if dit_build is not None:
+        try:
+            await dit_build
+        finally:
+            dit_build = None
+        ctx.log_line(
+            f"DiT build: anchor LoRA merge done in "
+            f"{monotonic() - dit_build_started:.1f}s, overlapped with the "
+            f"materials phase (lanes {prompt_cards}); sampling starts")
+
+    # ---- the sampling window is where the idle disk and CPU go --------------
+    # Nothing on the sampling critical path reads the disk: the DiT streams from
+    # host, the tower is already detached. Two jobs that used to sit on the
+    # tail move here, in this order (flush first so the Sol pins start from a
+    # clean allocator):
+    #   * the 22.7 GB ``cudaHostFree`` of the dropped text tower (~6 s), which
+    #     otherwise lands in front of the LoRA merge;
+    #   * the Sol decoder's 1.85 GB checkpoint read (~5 s cold), which otherwise
+    #     lands on the decode queue's first pop -- the decode of an already
+    #     sampled segment waits behind it.
+    def _sampling_window_work() -> None:
+        try:
+            manager.flush_text_hosts()
+        except Exception:
+            log.exception("flushing the dropped text tower failed")
+        if plan["vae"] != "sol":
+            return
+        started = monotonic()
+        for rt in runtimes:
+            try:
+                sol_vae(rt.config)
+            except Exception:
+                log.exception("Sol VAE preload failed on %s", rt.config.device)
+        ctx.log_line(
+            f"Sol VAE host preload: {len(runtimes)} card(s) ready in "
+            f"{monotonic() - started:.1f}s (sampling window, no card, no VRAM)")
+    threading.Thread(target=_sampling_window_work, name="sampling-window",
+                     daemon=True).start()
+
     seg_tasks = [asyncio.ensure_future(run_segment(pos)) for pos in range(total)]
     await sched.seal()
 
     out_dir = ctx.output_dir
-    # follow-decode state, one slot per segment (the director's decode pool):
-    # workers decode finished segments on cards the sampler has handed off;
-    # the coordinator writes the MP4 strictly in timeline order.
+    # decode state, one slot per segment.  The workers start as soon as the
+    # scheduler is sealed; they only ever get a card the chain can no longer
+    # dispatch to, and the coordinator writes the MP4 strictly in timeline
+    # order, waiting for each position's frames exactly once.
     decoded: list[torch.Tensor | None] = [None] * total
     decoded_wave: list[torch.Tensor | None] = [None] * total
     decoded_timings: list[dict[str, Any] | None] = [None] * total
@@ -1092,41 +1667,15 @@ async def run_series(ctx: JobContext, params: dict[str, Any]) -> dict[str, Any]:
                     return pos
             return None
 
-    async def _reuse_clip(pos: int, spec: dict[str, Any], result: dict[str, Any]) -> bool:
-        """Link a cached finished segment into the job dir; no card, no decode."""
-        clip, audio = result["clip"]
-        mp4_name, wav_name = segment_clip_names(spec["index"])
-        out_mp4, out_wav = out_dir / mp4_name, out_dir / wav_name
-        try:
-            await loop.run_in_executor(None, _link_or_copy, clip, out_mp4)
-            await loop.run_in_executor(None, _link_or_copy, audio, out_wav)
-        except OSError as exc:
-            log.warning("segment %d clip reuse failed (%s); decoding latents", pos, exc)
-            hit = await loop.run_in_executor(None, _load_segment, config, spec["key"])
-            if hit is None:
-                raise
-            result["final"], result["clip"] = hit[1], None
-            return False
-        meta = result.get("meta") or {}
-        frames = int(meta.get("export_frames") or 0)
-        if frames <= 0:
-            signature = await loop.run_in_executor(None, media.probe_video, out_mp4)
-            frames = int(signature.get("frames") or 0)
-        if frames <= 0:
-            raise RuntimeError(f"seg {pos + 1}: cached clip declares no frame count")
-        # the WAV is read once by the join, from the same linked sidecar
-        decoded[pos] = None
-        decoded_wave[pos] = None
-        decoded_timings[pos] = {}
-        decoded_info[pos] = {"hit": True, "card": result.get("card"),
-                             "timings": dict(result.get("timings") or {}),
-                             "cached_clip": True, "frames": frames,
-                             "file": mp4_name, "wav": wav_name}
-        ctx.log_line(f"seg {pos + 1}/{total}: reused cached clip {mp4_name}")
-        return True
+    sampling_done = asyncio.Event()
 
     async def decode_worker(worker: int) -> None:
-        """Decode whatever is sampled, whenever the sampler gives up a card."""
+        """Decode sampled segments on cards the chain has handed off.
+
+        Workers run during sampling too: a card is only offered once the chain
+        can never dispatch another segment to it (成品 keeps all but its
+        current card), so decoding there never competes with a forward.
+        """
         while True:
             ctx.check_cancelled()
             pos = await _claim_ready()
@@ -1140,26 +1689,31 @@ async def run_series(ctx: JobContext, params: dict[str, Any]) -> dict[str, Any]:
                 return
             card = None
             try:
-                if result.get("clip") is not None:
-                    if await _reuse_clip(pos, specs[pos], result):
-                        sampled[pos] = None
-                        continue
                 while card is None:
                     ctx.check_cancelled()
-                    if _failure() is not None:
+                    failure = _failure()
+                    if failure is not None:
+                        # the finally below sets ready[pos]; leaving neither
+                        # decoded nor decode_fail would make the coordinator
+                        # report "decode produced no frames" and hide this
+                        decode_fail[pos] = failure
                         return
-                    card = await sched.pop_idle_card(timeout=0.5)
+                    card = await sched.pop_idle_card(
+                        timeout=0.5, final_only=not sampling_done.is_set())
                 frames, waveform, timing = await manager.run_in_replica(
                     card, _decode_segment, ctx, runtimes[card],
                     result["final"], int(specs[pos]["latents"]["frame_count"]),
                     lambda fraction, stage, message: report(pos, fraction, stage, message),
                     ctx.check_cancelled,
+                    f"seg{pos + 1}",
+                    plan["vae"],
+                    release_resident=True,
+                    park=False,
                 )
                 decoded[pos] = frames
                 decoded_wave[pos] = waveform
                 decoded_timings[pos] = timing
-                decoded_info[pos] = {"hit": bool(result.get("hit")),
-                                     "slot": bool(result.get("slot")),
+                decoded_info[pos] = {"slot": bool(result.get("slot")),
                                      "card": result.get("card"),
                                      "timings": dict(result.get("timings") or {})}
                 sampled[pos] = None     # latents decoded: let them go
@@ -1201,10 +1755,37 @@ async def run_series(ctx: JobContext, params: dict[str, Any]) -> dict[str, Any]:
         info["name"] = mp4.name
         return info
 
+    # ---- join as the clips arrive -------------------------------------------
+    # The joined film used to be encoded only after the last segment's VAE
+    # decode; feeding each published clip into a FrameJoiner lets that encode
+    # overlap the rest of the sampling phase.  Same clips, same writer, same
+    # bytes — only the moment the encoder starts moves.
+    runs = _selection_runs(specs, needed)
+    run_joiners: dict[int, media.FrameJoiner] = {}
+    joiners: list[media.FrameJoiner] = []
+    # the pass-1 phase of a two-weight-set pair writes no clips, so it opens
+    # no join writer either (an opened-but-unfed writer must be aborted)
+    if plan["enabled"] and not pass1_only:
+        for number, run in enumerate(runs, start=1):
+            target = out_dir / (MP4_NAME if number == 1 else RUN_MP4 % number)
+            joiner = media.FrameJoiner(target, fps=fps,
+                                       sample_rate=AUDIO_SAMPLE_RATE, seam=True,
+                                       defer=True)
+            joiners.append(joiner)
+            for index in run:
+                run_joiners[index] = joiner
+
     encoded_count = 0
-    try:
-        decode_tasks = [asyncio.ensure_future(decode_worker(i))
-                        for i in range(max(1, len(sched.cards)))]
+    encode_task: asyncio.Task | None = None
+
+    async def _encode_in_order() -> None:
+        """Publish clips in timeline order as their decodes land.
+
+        Runs while sampling still does: a segment decoded on a handed-off card
+        is encoded immediately instead of waiting for the last forward, which
+        is what keeps the x264 pass off the tail's critical path.
+        """
+        nonlocal encoded_count, frames_total
         for pos in range(total):
             spec = specs[pos]
             if not spec["render"]:
@@ -1229,52 +1810,62 @@ async def run_series(ctx: JobContext, params: dict[str, Any]) -> dict[str, Any]:
             decoded_info[pos] = None
             timings = dict(info.get("timings") or {})
             timings.update(decode_timing)
-            hit = bool(info.get("hit"))
             seg_card = info.get("card")
             mp4_name, wav_name = segment_clip_names(spec["index"])
             out_mp4, out_wav = out_dir / mp4_name, out_dir / wav_name
 
-            if info.get("cached_clip"):
-                # the finished clip was linked into the job dir during decode
-                segment_frames = int(info.get("frames") or 0)
-                if segment_frames <= 0:
-                    raise RuntimeError(f"seg {pos + 1}: cached clip declares no frames")
-            else:
-                if frames is None:
-                    raise RuntimeError(f"seg {pos + 1}: decode produced no frames")
-                frames, waveform = _trim(frames, waveform, spec["trim_frames"], fps)
-                encoded = await loop.run_in_executor(
-                    None, _encode_segment, out_mp4, out_wav, frames, waveform)
-                if (int(encoded["width"]), int(encoded["height"])) != output_size:
-                    raise RuntimeError(
-                        f"seg {pos + 1} encoded {encoded['width']}x{encoded['height']}, "
-                        f"expected {output_size[0]}x{output_size[1]}")
-                segment_frames = int(encoded["frames"])
-                await loop.run_in_executor(None, _save_segment_clip, config, spec["key"],
-                                           out_mp4, out_wav, {
-                    "index": spec["index"],
-                    "pinned": spec["pinned"],
-                    "sample_frames": int(spec["latents"]["frame_count"]),
-                    "trim_frames": int(spec["trim_frames"]),
-                    "export_frames": segment_frames,
-                    "seed": spec["seed"],
-                    "keyframes": len(spec["keyframes"]),
-                    "references": len(spec["references"]),
-                    "videos": len(spec["videos"]),
-                    "audios": len(spec["audios"]),
-                    "reference_drops": spec["reference_drops"],
-                    "file": mp4_name,
-                    "wav": wav_name,
-                })
-                del frames, waveform
+            if frames is None:
+                raise RuntimeError(f"seg {pos + 1}: decode produced no frames")
+            frames, waveform = _trim(frames, waveform, spec["trim_frames"], fps)
+            # feed the *decoded* pixels straight into the joined film: the
+            # per-segment mp4 is lossy H.264, and re-reading it would join a
+            # double-compressed copy after a full decode. ``frames`` is the
+            # uint8 [1,3,F,H,W] the encoder is about to see, so ``body`` is
+            # the same pixels in the joiner's [F,3,H,W] layout.
+            body = frames[0].permute(1, 0, 2, 3).contiguous()
+            # the director mutes the discarded-window ring where the body is
+            # born (audio_export.strip_head_leftover), so the per-segment
+            # clip carries it as well as every later merge
+            waveform = seam.strip_head_leftover(waveform, AUDIO_SAMPLE_RATE)
+            encoded = await loop.run_in_executor(
+                None, _encode_segment, out_mp4, out_wav, frames, waveform)
+            if (int(encoded["width"]), int(encoded["height"])) != output_size:
+                raise RuntimeError(
+                    f"seg {pos + 1} encoded {encoded['width']}x{encoded['height']}, "
+                    f"expected {output_size[0]}x{output_size[1]}")
+            segment_frames = int(encoded["frames"])
+            await loop.run_in_executor(None, _save_segment_clip, config, spec["key"],
+                                       out_mp4, out_wav, {
+                "index": spec["index"],
+                "vae": plan["vae"],
+                "pinned": spec["pinned"],
+                "sample_frames": int(spec["latents"]["frame_count"]),
+                "trim_frames": int(spec["trim_frames"]),
+                "export_frames": segment_frames,
+                "seed": spec["seed"],
+                "keyframes": len(spec["keyframes"]),
+                "references": len(spec["references"]),
+                "videos": len(spec["videos"]),
+                "audios": len(spec["audios"]),
+                "reference_drops": spec["reference_drops"],
+                "file": mp4_name,
+                "wav": wav_name,
+            })
+            del frames, waveform
 
+            joiner = run_joiners.get(spec["index"])
+            if joiner is not None:
+                # ``body`` skips the joiner's own mp4 decode
+                await loop.run_in_executor(
+                    None, functools.partial(joiner.add, out_mp4, body=body))
+            body = None
             seg_paths.append(out_mp4)
             seg_wavs.append(out_wav)
             frames_total += segment_frames
             segments_meta.append({
                 "index": spec["index"],
                 "pinned": spec["pinned"],
-                "cache": "hit" if hit else ("slot" if info.get("slot") else "miss"),
+                "cache": "slot" if info.get("slot") else "miss",
                 "card": seg_card,
                 "sample_frames": int(spec["latents"]["frame_count"]),
                 "trim_frames": int(spec["trim_frames"]),
@@ -1291,33 +1882,101 @@ async def run_series(ctx: JobContext, params: dict[str, Any]) -> dict[str, Any]:
                 "timings": timings,
             })
             encoded_count += 1
-            with progress_lock:
-                # encode sits between the sampling band and the join; the job
-                # percent keeps its no-backwards rule here too
-                pct = max(last_pct[0], 90.0 + 3.0 * encoded_count / max(1, len(needed)))
-                pct = min(pct, 93.0)
-                last_pct[0] = pct
-            ctx.progress(
-                pct, "encode",
-                f"encoded {encoded_count}/{len(needed)} segment clip(s)",
-                segment=spec["index"] + 1, segment_total=total,
-                segments_done=total, remaining_segments=0,
-                phase="encode",
-                stage_percent=round(100.0 * encoded_count / max(1, len(needed)), 2),
-            )
+            # while sampling still runs, its own reports own the progress bar;
+            # the encode band below is only meaningful once sampling is over
+            if all(task.done() for task in seg_tasks):
+                with progress_lock:
+                    # encode sits between the sampling band and the join; the
+                    # job percent keeps its no-backwards rule here too
+                    pct = max(last_pct[0], 90.0 + 3.0 * encoded_count / max(1, len(needed)))
+                    pct = min(pct, 93.0)
+                    last_pct[0] = pct
+                ctx.progress(
+                    pct, "encode",
+                    f"encoded {encoded_count}/{len(needed)} segment clip(s)",
+                    segment_total=total,
+                    segments_done=total, remaining_segments=0,
+                    # no segment holds a card any more: publishing an empty set
+                    # is what tells the reader "don't show a current segment"
+                    active_segments=[],
+                    phase="encode",
+                    stage_percent=round(100.0 * encoded_count / max(1, len(needed)), 2),
+                )
             ctx.check_cancelled()
 
+    try:
+        if pass1_only:
+            # 一采 phase of a two-weight-set pair: sample every segment, write
+            # the pass-1 slots, and stop. Nothing is decoded (the deliverable
+            # is the second pass), so there is no decode pool, no encode, no
+            # join, and no series-cache entry.
+            await asyncio.gather(*seg_tasks)
+            ctx.log_line(
+                "pass-1 phase complete: every segment's pass-1 latent is in its slot")
+            for card in sorted(render_cards):
+                try:
+                    runtimes[card].release_dit_resident()
+                except Exception:
+                    log.exception(
+                        "releasing the DiT resident window on card %d failed", card)
+            job_devices = [runtimes[card].device for card in sorted(render_cards)]
+            freed = await loop.run_in_executor(
+                None, functools.partial(manager.release_dit_hosts, job_devices))
+            ctx.log_line(
+                f"pass-1 weights released on {len(job_devices)} card(s) "
+                f"({freed} bundle(s)); the pass-2 phase loads the other set")
+            return {"kind": "series-pass1", "segment_keys": segment_keys,
+                    "prepared": prepared,
+                    "timings": {"total_s": round(monotonic() - started, 3)}}
+        # ---- unified tail: the pool attaches to a card the moment the chain
+        # releases it, while the remaining cards still sample ----
+        # Decoding one segment at a time mid-chain leaves a card idle the moment
+        # segments outnumber cards, and pays a VAE residency per segment. A
+        # single pool keeps each card's decoder resident across its share of the
+        # segments; feeding each clip to the writer as it lands moves the x264
+        # pass off the tail as well.
+        decode_tasks = [asyncio.ensure_future(decode_worker(i))
+                        for i in range(max(1, len(sched.cards)))]
+        encode_task = asyncio.ensure_future(_encode_in_order())
         await asyncio.gather(*seg_tasks)
+        sampling_done.set()
+        ctx.log_line("sampling phase complete: every segment sampled")
+        busy = set(sched.reserved_cards)
+        for card in sorted(render_cards):
+            if card in busy:  # already decoding: its worker dropped the window
+                continue
+            try:
+                runtimes[card].release_dit_resident()
+            except Exception:
+                log.exception("releasing the DiT resident window on card %d failed", card)
+        await encode_task
         await asyncio.gather(*decode_tasks)
+        ctx.log_line("decode phase complete: every segment decoded")
+        # the pool is over: swap each card's resident decoder back to host RAM
+        for card in sorted(render_cards):
+            try:
+                runtimes[card].park_vaes(plan["vae"])
+            except Exception:
+                log.exception("parking the VAEs on card %d failed", card)
+        # Nothing downstream of sampling reads the DiT: decode, encode and join
+        # touch only the parked VAE pair. Hand this job's checkpoints back to
+        # the OS now instead of at job end -- a pair run with two weight sets
+        # would otherwise pin ~39 GB of host RAM through the whole tail. Only
+        # the cards this series rendered on: the pool spans every replica and a
+        # second job may hold a DiT on one we never claimed. Runs on its own
+        # thread: the ``cudaHostFree`` storm is multi-second.
+        job_devices = [runtimes[card].device for card in sorted(render_cards)]
+        await loop.run_in_executor(
+            None, functools.partial(manager.release_dit_hosts, job_devices))
         if not seg_paths:
             raise RuntimeError("series produced no segments")
-        # The join always reads the local segment mp4s.  With continuity off no
-        # frame needs grading, so the clips are spliced at packet level (video
-        # copied verbatim) and only the track is rebuilt; continuity on decodes,
-        # grades the two windows touching every seam and encodes once.
+        # With continuity on the clips were already streamed into the joined
+        # film while the tail was sampling; closing the video and splicing the
+        # per-segment audio is all that is left.  With continuity off no frame
+        # needs grading, so the clips are spliced at packet level (video copied
+        # verbatim) and only the track is rebuilt.
         # 「选择运行」 joins each run of checked segments on its own and never
         # across a gap; run 1 is the job's clip, later runs get ``run_NN``.
-        runs = _selection_runs(specs, needed)
         ctx.progress(93, "encode",
                      f"joining {len(seg_paths)} segment clip(s) into {len(runs)} run(s)",
                      segment_total=total, segments_done=total, remaining_segments=0,
@@ -1344,14 +2003,22 @@ async def run_series(ctx: JobContext, params: dict[str, Any]) -> dict[str, Any]:
                 mp4 = out_dir / (RUN_MP4 % number)
                 wav = out_dir / (RUN_WAV % number)
             if plan["enabled"]:
-                join = functools.partial(
-                    media.concat_video, paths, mp4, wavs,
-                    wav_path=wav, fps=fps, sample_rate=AUDIO_SAMPLE_RATE, seam=True)
+                part = await loop.run_in_executor(
+                    None, functools.partial(run_joiners[run[0]].finish, wavs,
+                                            wav_path=wav))
+                if part.get("mode") == "splice":
+                    # every join was a hard cut and rewrote nothing: mux the
+                    # clips' packets verbatim instead of encoding the same
+                    # pixels a second time (one less lossy generation)
+                    splice = functools.partial(
+                        media.concat_stream_copy, paths, mp4, wavs,
+                        wav_path=wav, fps=fps, sample_rate=AUDIO_SAMPLE_RATE)
+                    part = await loop.run_in_executor(None, splice)
             else:
                 join = functools.partial(
                     media.concat_stream_copy, paths, mp4, wavs,
                     wav_path=wav, fps=fps, sample_rate=AUDIO_SAMPLE_RATE)
-            part = await loop.run_in_executor(None, join)
+                part = await loop.run_in_executor(None, join)
             joined_frames += int(part["frames"])
             if number == 1:
                 info = part
@@ -1369,14 +2036,21 @@ async def run_series(ctx: JobContext, params: dict[str, Any]) -> dict[str, Any]:
                      segment_total=total, segments_done=total, remaining_segments=0,
                      phase="export", stage_percent=0.0)
 
-        timings = {"total_s": round(monotonic() - started, 3)}
-        result = _series_result(ctx, plan, segment_keys, series_key, hit=False,
+        own_s = monotonic() - started
+        timings = {"total_s": round(own_s + prior_s, 3)}
+        if prior_s:
+            # the two-phase pair: this call is the pass-2 phase, and the job's
+            # wall clock is both phases together
+            timings["pass1_s"] = round(prior_s, 3)
+            timings["pass2_s"] = round(own_s, 3)
+        result = _series_result(ctx, plan, segment_keys, series_key,
                                 frames_total=frames_total, audio_seconds=audio_seconds,
                                 output_size=(int(info["width"]), int(info["height"])),
                                 segments_meta=segments_meta, timings=timings,
                                 chains=sched.chains, slot_scope=slot_scope,
                                 merge_mode=info.get("mode"),
-                                runs=runs, run_files=run_files)
+                                runs=runs, run_files=run_files,
+                                second_stage=second_stage)
         if disk_cache:
             try:
                 with diskcache.lease(cache_dir):
@@ -1396,6 +2070,7 @@ async def run_series(ctx: JobContext, params: dict[str, Any]) -> dict[str, Any]:
                             "loras": [[Path(path).name, strength]
                                       for path, strength in (plan["loras"] or [])],
                             "attention_backend": plan["attention_backend"],
+                            "second": second_plan_key(plan) or None,
                             "upscale": plan["upscale"],
                             "continuity": plan["continuity"],
                         },
@@ -1412,8 +2087,13 @@ async def run_series(ctx: JobContext, params: dict[str, Any]) -> dict[str, Any]:
                      phase="done", stage_percent=100.0)
         return result
     finally:
+        for joiner in joiners:
+            try:
+                joiner.abort()   # discards a half-written join on failure
+            except Exception:
+                log.exception("aborting the join writer failed")
         pending = [task for task in list(seg_tasks) + list(decode_tasks)
-                   if task is not None]
+                   + [encode_task] if task is not None]
         for task in pending:
             if not task.done():
                 task.cancel()
@@ -1440,53 +2120,12 @@ def _final_size(plan: dict[str, Any]) -> tuple[int, int]:
     return w_px, h_px
 
 
-def _cached_segments_meta(config, specs: list[dict[str, Any]],
-                          segment_keys: list[str]) -> list[dict[str, Any]]:
-    """Per-segment rows for a warm series result, rebuilt from the segment cache.
-
-    A series cache hit skips rendering, so the live per-segment info does not
-    exist; the cached ``meta.json`` carries the same counts and timings, and the
-    API contract stays identical whether the series was rendered or served.
-    """
-    rows = []
-    for spec, key in zip(specs, segment_keys):
-        if not spec["render"]:
-            continue  # a 「选择运行」 only delivers the checked segments
-        meta: dict[str, Any] = {}
-        try:
-            meta = json.loads((_segment_dir(config, key) / "meta.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            meta = {}
-        mp4_name, wav_name = segment_clip_names(spec["index"])
-        rows.append({
-            "index": int(meta.get("index", spec["index"])),
-            "pinned": bool(meta.get("pinned", spec["pinned"])),
-            "cache": "hit",
-            "card": None,
-            "sample_frames": int(meta.get("sample_frames", spec["latents"]["frame_count"])),
-            "trim_frames": int(meta.get("trim_frames", spec["trim_frames"])),
-            "export_frames": int(meta.get("export_frames", spec["export_frames"])),
-            "seed": int(meta.get("seed", spec["seed"])),
-            "keyframes": int(meta.get("keyframes", len(spec["keyframes"]))),
-            "references": int(meta.get("references", len(spec["references"]))),
-            "videos": int(meta.get("videos", len(spec["videos"]))),
-            "audios": int(meta.get("audios", len(spec["audios"]))),
-            "reference_drops": meta.get("reference_drops", spec["reference_drops"]),
-            "key": meta.get("key") or key,
-            "file": meta.get("file") or mp4_name,
-            "wav": meta.get("wav") or wav_name,
-            "timings": dict(meta.get("timings") or {}),
-        })
-    return rows
-
-
 def _series_result(
     ctx: JobContext,
     plan: dict[str, Any],
     segment_keys: list[str],
     series_key: str,
     *,
-    hit: bool,
     frames_total: int,
     audio_seconds: float,
     output_size: tuple[int, int],
@@ -1497,6 +2136,7 @@ def _series_result(
     merge_mode: str | None = None,
     runs: list[list[int]] | None = None,
     run_files: list[str] | None = None,
+    second_stage: str | None = None,
 ) -> dict[str, Any]:
     out_dir = ctx.output_dir
     files = []
@@ -1554,8 +2194,12 @@ def _series_result(
             "base_height": plan["height"],
             "upscale": plan["upscale"],
             "upscale_megapixels": plan["upscale_megapixels"],
-            "second_stage": ("direct" if plan["direct"]
-                             else ("pair" if plan["upscale"] is not None else "off")),
+            "second_stage": (second_stage
+                             or ("direct" if plan["direct"]
+                                 else ("pair" if plan["upscale"] is not None else "off"))),
+            # the run was split into pass-1 and pass-2 phases because the two
+            # passes use different weights; one submission, one weight set at a time
+            "two_phase": bool(second_stage),
             "frames": frames_total,
             "fps": fps,
             "duration_s": round(frames_total / float(fps), 3),
@@ -1565,6 +2209,7 @@ def _series_result(
             "loras": [[Path(path).name, strength]
                       for path, strength in (plan["loras"] or [])],
             "attention_backend": plan["attention_backend"],
+            "second": second_plan_key(plan) or None,
             "continuity": {
                 "enabled": plan["enabled"],
                 "mode": plan["continuity_mode"],
@@ -1577,7 +2222,7 @@ def _series_result(
                 "cards": sorted({row["card"] for row in segments_meta if row.get("card") is not None}),
                 "chains": chains or [],
             },
-            "cache": {"key": series_key, "hit": hit, "segments": segment_keys},
+            "cache": {"key": series_key, "segments": segment_keys},
             "slots": {"scope": slot_scope, "reuse_on_second_pass": True},
             "merge": merge_mode,
             "timings": timings,

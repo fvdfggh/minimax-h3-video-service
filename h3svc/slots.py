@@ -15,13 +15,20 @@ latent file per position:
     cache/slots/<scope>/pass1/0003.pt   (+ 0003.json)
     cache/slots/<scope>/pass2/0003.pt
 
+``<scope>`` for pass-1 slots never carries the pass-2 weights (that is what
+lets a 「仅一采」 run feed the 「仅二采」 run that follows it, and those two are
+the documented way to switch weight sets); pass-2 slots use
+:func:`scope_digest_pass2`, which adds the pass-2 checkpoint / LoRA when it
+differs, so a pass-2 latent is never reused as an anchor by other weights.
+
 ``scope`` is the caller's episode/project id when it sends one; without it a
 structural digest (model, canvas, fps, per-segment frame geometry, continuity
 knobs) plays the role, so a prompt edit keeps the same scope.  Every render
-writes its slots; only a request that actually runs a second pass
-(``upscale`` set) *reads* a positional pass-1 latent, and only when its own
-content key missed.  A plain re-run with an edited prompt therefore renders
-pass 1 fresh, while「改了提示词做二采」finds the previous pass-1 render.
+writes its pass-1 slot; only a request that actually runs a second pass
+(``upscale`` set) writes pass-2 slots and *reads* a positional pass-1 latent,
+and only when its own content key missed.  A plain re-run with an edited prompt
+therefore renders pass 1 fresh, while「改了提示词做二采」finds the previous
+pass-1 render.
 """
 
 from __future__ import annotations
@@ -39,7 +46,10 @@ from . import diskcache
 
 log = logging.getLogger(__name__)
 
-SLOT_VERSION = 1
+#: 2: the slot namespace now carries the continuity structure (mode / seam /
+#: write_head / x0_lag) even when the caller sends an explicit scope, so a
+#: continue run can never start its second pass from a guide-era pass-1 latent.
+SLOT_VERSION = 2
 STAGE_PASS1 = "pass1"
 STAGE_PASS2 = "pass2"
 META_NAME = "meta.json"
@@ -56,10 +66,34 @@ def _digest(body: dict[str, Any]) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
-def scope_digest(plan: dict[str, Any], explicit: Any = None) -> str:
-    """Namespace for the slot table: explicit caller scope, else structure."""
-    if explicit is not None and str(explicit).strip():
-        return "x" + _digest({"version": SLOT_VERSION, "scope": str(explicit).strip()})[:23]
+def _lora_names(value: Any) -> list[list[Any]]:
+    return [[Path(path).name, strength] for path, strength in (value or ())]
+
+
+def _second_structure(plan: dict[str, Any]) -> dict[str, Any] | None:
+    """Pass-2 model config when it differs and a second pass actually runs.
+
+    Same rule as ``series.second_plan_key`` (kept local: series imports this
+    module). ``None`` leaves the historical scope digest untouched.
+    """
+    if plan.get("upscale") is None:
+        return None
+    model2 = plan.get("second_model") or plan.get("model")
+    loras2 = plan.get("second_loras")
+    backend2 = plan.get("second_attention_backend") or ""
+    differs = (model2 != plan.get("model")
+               or (loras2 is not None and _lora_names(loras2) != _lora_names(plan.get("loras")))
+               or backend2 != (plan.get("attention_backend") or ""))
+    if not differs:
+        return None
+    return {
+        "model": model2,
+        "attention_backend": backend2,
+        "loras": None if loras2 is None else _lora_names(loras2),
+    }
+
+
+def _structure(plan: dict[str, Any]) -> dict[str, Any]:
     body = {
         "version": SLOT_VERSION,
         "canvas": [int(plan["width"]), int(plan["height"])],
@@ -71,7 +105,41 @@ def scope_digest(plan: dict[str, Any], explicit: Any = None) -> str:
     }
     for key in _STRUCT_KEYS:
         body[key] = plan.get(key)
-    return _digest(body)[:24]
+    return body
+
+
+def _scope_name(structure: dict[str, Any], explicit: Any) -> str:
+    if explicit is not None and str(explicit).strip():
+        return "x" + _digest({"scope": str(explicit).strip(), "structure": structure})[:23]
+    return _digest(structure)[:24]
+
+
+def scope_digest(plan: dict[str, Any], explicit: Any = None) -> str:
+    """Pass-1 slot namespace: explicit caller scope, else structure.
+
+    Pass-1 latents do not depend on the pass-2 weights, so those stay out of
+    this digest: a 「仅一采」 run and the 「仅二采」 run that follows it (with a
+    different checkpoint / LoRA) must land in the same namespace, otherwise
+    the second pass cannot find the first pass's latents at all.  The
+    structure is part of both variants: the latents in one position are only
+    interchangeable when they were rendered by the same continuity mechanism,
+    no matter which episode id the caller names.
+    """
+    return _scope_name(_structure(plan), explicit)
+
+
+def scope_digest_pass2(plan: dict[str, Any], explicit: Any = None) -> str:
+    """Pass-2 slot namespace: the pass-1 structure plus the pass-2 weights.
+
+    A pass-2 latent *is* produced by the pass-2 checkpoint / LoRA, so a
+    differing set gets its own namespace and can never be reused as an anchor
+    by a run that resamples with other weights.
+    """
+    structure = _structure(plan)
+    second = _second_structure(plan)
+    if second is not None:
+        structure["second"] = second
+    return _scope_name(structure, explicit)
 
 
 def _scope_dir(config, scope: str) -> Path:

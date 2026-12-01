@@ -25,8 +25,9 @@ from typing import Any, Callable, Sequence
 
 import torch
 
-from .. import diskcache, materials, media, refcache
+from .. import diskcache, fingerprint, materials, media, refcache
 from ..models.latent import FPS, empty_latents
+from ..models.runtime import sol_vae
 from ..models.te import vision_grid, vision_tokens
 from ..models.te_tokenizer import token_tags
 from ..models.upscaler import target_final_pixels
@@ -57,10 +58,10 @@ WAV_NAME = "audio.wav"
 # Bump whenever the conditioning numerics change.
 CACHE_VERSION = 7
 
-#: Production second-pass defaults: manual sigmas ``0.85, 0.5``
-#: (``[0.85, 0.5, 0.0]`` once normalized) and a fixed seed.
+#: Second-pass defaults when the caller wires no sigmas: the director's
+#: ``DEFAULT_SECOND_SIGMAS`` (three steps), plus its fixed seed.
 SECOND_PASS_SEED = 20240
-SECOND_PASS_SIGMAS = (0.85, 0.5, 0.0)
+SECOND_PASS_SIGMAS = (0.85, 0.7250, 0.4219, 0.0)
 #: The director's ``DEFAULT_SECOND_SIGMA_SAMPLER``: when ``second_sampler``
 #: follows pass 1 but no explicit pass-2 sigmas were wired, the native second
 #: pass uses euler.
@@ -76,6 +77,11 @@ def _no_progress(fraction: float, stage: str, message: str | None) -> None:
 
 def _no_cancel() -> None:
     return None
+
+
+def _lora_key(value: Any) -> list[tuple[Any, Any]]:
+    """Normalize a LoRA set into ``(path, strength)`` pairs for comparison."""
+    return [(path, strength) for path, strength in (value or ())]
 
 
 def material_signature(specs: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
@@ -144,8 +150,8 @@ def effective_pass1(params: dict[str, Any]) -> dict[str, Any]:
 def effective_pass2(params: dict[str, Any], pass1: dict[str, Any]) -> dict[str, Any]:
     """Pass-2 sampling knobs, independent of pass 1.
 
-    Defaults are the production constants (fixed seed, ``0.85/0.5`` schedule)
-    and pass 1's flow shifts.
+    Defaults are the director's unwired fallbacks (fixed seed, three-step
+    ``0.85/0.725/0.4219/0`` schedule) and pass 1's flow shifts.
     """
     override = params.get("pass2") or {}
     shift_video = float(override.get("shift_video", pass1["shift_video"]))
@@ -173,8 +179,7 @@ def effective_pass2(params: dict[str, Any], pass1: dict[str, Any]) -> dict[str, 
 
 def effective_params(params: dict[str, Any]) -> dict[str, Any]:
     pass1 = effective_pass1(params)
-    pass2 = effective_pass2(params, pass1)
-    return {
+    out = {
         "prompt": params["prompt"],
         "model": params.get("model") or "ref2va",
         "width": int(params.get("width") or 864),
@@ -194,9 +199,11 @@ def effective_params(params: dict[str, Any]) -> dict[str, Any]:
         "loras": [[Path(path).name, strength]
                   for path, strength in (params.get("loras") or [])],
         "attention_backend": params.get("attention_backend") or "",
+        # job-level text encoder; both passes share one encoded context
+        "te_backend": params.get("te_backend") or "",
         "run_model": params.get("run_model") or "model",
         "pass1": pass1,
-        "pass2": pass2,
+        "pass2": effective_pass2(params, pass1),
         "upscale": params.get("upscale"),
         "second_stage": params.get("second_stage")
                           or ("pair" if params.get("upscale") else "off"),
@@ -206,6 +213,34 @@ def effective_params(params: dict[str, Any]) -> dict[str, Any]:
         "videos": material_signature(params.get("videos")),
         "audios": material_signature(params.get("audios")),
         "reference_drops": int(params.get("reference_drops") or 0),
+    }
+    # The pass-2 model config only enters the identity when it actually differs:
+    # an unchanged second pass must keep the cache entry it has always had.
+    second = second_config(params)
+    if second["model"] != out["model"]:
+        out["second_model"] = second["model"]
+    if second["loras"] is not None and [
+            [Path(path).name, strength] for path, strength in second["loras"]
+    ] != out["loras"]:
+        out["second_loras"] = [[Path(path).name, strength]
+                               for path, strength in second["loras"]]
+    if second["attention_backend"] and second["attention_backend"] != out["attention_backend"]:
+        out["second_attention_backend"] = second["attention_backend"]
+    return out
+
+
+def second_config(params: dict[str, Any]) -> dict[str, Any]:
+    """Pass-2 model configuration resolved against pass 1.
+
+    ``model`` is always a concrete checkpoint; ``loras`` is the explicit list
+    when the caller gave one (``None`` = follow pass 1); ``attention_backend``
+    is the explicit backend or ``""`` (follow pass 1).
+    """
+    second = params.get("second") or {}
+    return {
+        "model": second.get("model") or params.get("model") or "ref2va",
+        "loras": second.get("loras"),
+        "attention_backend": second.get("attention_backend") or "",
     }
 
 
@@ -235,8 +270,10 @@ def cache_key(
 
 
 #: Second-pass knobs that must not split the pass-1 latent cache: changing the
-#: upscale target or the pass-2 schedule does not change what pass 1 produced.
-_PASS1_ONLY_DROP = ("pass2", "upscale", "second_stage")
+#: upscale target, the pass-2 schedule or the pass-2 model config does not
+#: change what pass 1 produced.
+_PASS1_ONLY_DROP = ("pass2", "upscale", "second_stage", "second_model",
+                    "second_loras", "second_attention_backend")
 
 #: ``pair`` and ``direct`` produce the same pass-2 latents from the same inputs,
 #: so the stage flag is the one field the pass-2 identity must not carry.
@@ -456,11 +493,22 @@ def decode_latents(
     frame_count: int,
     progress: Progress | None = None,
     cancel: Callable[[], None] | None = None,
+    tag: str = "",
+    vae: str = "video",
+    park: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, dict[str, float]]:
-    """Decode a native latent pair to ``([1,3,F,H,W]`` pixels, ``[1,2,L]`` audio)."""
+    """Decode a native latent pair to ``([1,3,F,H,W]`` pixels, ``[1,2,L]`` audio).
+
+    ``vae`` picks the pixel decoder: ``video`` (the 36-block stock decoder) or
+    ``sol`` (the 24-block ``minimax_h3_sol_vae`` variant, same latent space).
+    ``park=False`` keeps the decoder on the card across calls (a decode *pool*
+    that runs several segments back to back pays the ~1.2 s upload once instead
+    of once per segment); the caller parks it when the pool ends.
+    """
     progress = progress or _no_progress
     cancel = cancel or _no_cancel
     device = torch.device(bundle.config.device)
+    decoder = bundle.video_vae if vae != "sol" else sol_vae(bundle.config)
     timings: dict[str, float] = {}
     marker = monotonic()
     progress(0.86, "decode_video", "decoding video latents")
@@ -469,23 +517,30 @@ def decode_latents(
         cancel()
         progress(0.86 + 0.08 * done / max(total, 1), "decode_video", f"chunk {done}/{total}")
 
-    bundle.video_vae.to_compute()
+    decoder.to_compute()
     bundle.audio_vae.to_compute(device)
     try:
         with torch.inference_mode():  # VAE weights keep requires_grad=True from the loader
-            frames = bundle.video_vae.decode(video, on_chunk=on_chunk)
+            frames = decoder.decode(video, on_chunk=on_chunk)
             timings["video_decode_s"] = round(monotonic() - marker, 3)
             cancel()
 
             marker = monotonic()
             progress(0.95, "decode_audio", "decoding audio latents")
             waveform = bundle.audio_vae.decode(audio).detach().cpu().float()
+            # comfy's VAEDecodeAudio (the director's decode node) level-normalizes
+            # the track by max(5*std, 1); the raw BigVGAN output is clamped to
+            # [-1, 1] and lands louder than every director artifact without it
+            scale = torch.std(waveform, dim=[1, 2], keepdim=True) * 5.0
+            scale[scale < 1.0] = 1.0
+            waveform = waveform / scale
             timings["audio_decode_s"] = round(monotonic() - marker, 3)
     finally:
-        # keep the card free for the next clip's DiT forward; the host tensors
-        # are the shared originals, so this is a pointer swap, not a D2H copy
-        bundle.video_vae.to_host()
-        bundle.audio_vae.to_host()
+        if park:
+            # keep the card free for the next clip's DiT forward; the host tensors
+            # are the shared originals, so this is a pointer swap, not a D2H copy
+            decoder.to_host()
+            bundle.audio_vae.to_host()
     if not torch.isfinite(frames).all():
         raise RuntimeError("video decode produced non-finite frames; refusing to encode")
     if not torch.isfinite(waveform).all():
@@ -498,13 +553,13 @@ def decode_latents(
         f"decoded: frames {tuple(frames.shape)} in "
         f"[{float(frames.min()):.3f}, {float(frames.max()):.3f}], "
         f"audio {waveform.shape[-1] / AUDIO_SAMPLE_RATE:.3f}s "
-        f"absmax {float(waveform.abs().max()):.4f}"
+        f"absmax {float(waveform.abs().max()):.4f} (vae={vae})"
     )
+    fingerprint.mark(ctx.log_line, "decode.out", tag, frames=frames, waveform=waveform)
     return frames, waveform, timings
 
 
 def _te_materials(
-    model: str,
     images: list[dict[str, Any]],
     videos: list[dict[str, Any]],
     audios: list[dict[str, Any]],
@@ -513,13 +568,16 @@ def _te_materials(
 ) -> tuple[list[dict], list[tuple[tuple, torch.Tensor, str]]]:
     """Presentation items and the pixels the tower sees, in request order.
 
-    ref2va splices every image and every reference video (2 fps frame pairs,
-    timestamped) in; fl2va shows the first- and last-frame keyframes. Anchors
+    The materials decide the presentation, never the checkpoint (the director
+    does the same: any reference material switches the segment to the reference
+    geometry). With references the tower sees every image and every reference
+    video (2 fps frame pairs, timestamped); without them it sees the first and
+    last keyframes, which is what a first/last-frame prompt names. Anchors
     anywhere else are guides for the DiT only (AddGuide semantics). Keys carry
     the content hash and the exact block geometry, so a cached ViT output is
     only reused for identical pixels.
     """
-    if model == "fl2va":
+    if not (images or videos or audios):
         wanted = [0] if frame_count <= 1 else [0, frame_count - 1]
         te_items: list[tuple[tuple, torch.Tensor, str]] = []
         for resolved in wanted:
@@ -570,6 +628,201 @@ def _anchor_meta(anchor: dict[str, Any]) -> dict[str, Any]:
     return row
 
 
+def _prepare_materials(
+    config: Any,
+    *,
+    prompt: str,
+    references: list[dict[str, Any]] | None,
+    videos: list[dict[str, Any]] | None,
+    audios: list[dict[str, Any]] | None,
+    keyframes: list[dict[str, Any]] | None,
+    width: int,
+    height: int,
+    frame_count: int,
+    audio_t: int,
+    ref_image_size: str,
+    keyframe_offset: int,
+    fps: int,
+    progress: Progress,
+    cancel: Callable[[], None],
+) -> dict[str, Any]:
+    """Decode the uploaded materials into blocks and probe the latent disk.
+
+    Only pixels and decoded frames are produced here; the VAE latents need the
+    bundle (and with it the encoder), so they are encoded once the VAEs are
+    resident. The series calls this a few times per segment on purpose: for the
+    text presentation, for its VAE phase (cache fill, no DiT), and again inside
+    :func:`render_clip`, which then hits that cache. All hit the same upload
+    reads and cost milliseconds.
+    """
+    out: dict[str, Any] = {
+        "prepped": False, "ref_blocks": [], "video_blocks": [], "audio_blocks": [],
+        "anchors": [], "dropped": [], "text_guides": [], "text_lines": [],
+        "prompt": prompt, "ref_store": None, "disk_tag": None, "disk_hits": 0,
+    }
+    if not (references or keyframes or videos or audios):
+        return out
+    progress(0.01, "encode_materials", "preparing materials")
+    ref_blocks = materials.prepare_references(
+        references or [], canvas_width=width, canvas_height=height,
+        ref_image_size=ref_image_size,
+    )
+    video_blocks = materials.prepare_reference_videos(
+        videos or [], frame_count=frame_count,
+        canvas_width=width, canvas_height=height, fps=fps)
+    audio_blocks = materials.prepare_reference_audios(audios or [])
+    anchors, dropped, text_guides = materials.prepare_keyframes(
+        keyframes or [], canvas_width=width, canvas_height=height,
+        frame_count=frame_count, audio_t=int(audio_t),
+        keyframe_offset=keyframe_offset, fps=fps,
+    )
+    prompt, text_lines = materials.append_text_keyframes(
+        prompt, text_guides, fps=fps, frame_offset=keyframe_offset)
+    ref_store = None
+    disk_tag: dict[str, Any] | None = None
+    disk_hits = 0
+    if config.cache_max_bytes > 0:
+        ref_store = refcache.RefLatentStore(config)
+        disk_tag = refcache.encoder_tag(config)
+        disk_hits = materials.probe_disk(
+            ref_store, disk_tag, ref_blocks, anchors,
+            canvas_width=width, canvas_height=height,
+            ref_image_size=ref_image_size,
+        )
+    cancel()
+    out.update(
+        prepped=True, ref_blocks=ref_blocks, video_blocks=video_blocks,
+        audio_blocks=audio_blocks, anchors=anchors, dropped=dropped,
+        text_guides=text_guides, text_lines=text_lines, prompt=prompt,
+        ref_store=ref_store, disk_tag=disk_tag, disk_hits=disk_hits,
+    )
+    return out
+
+
+def prepare_text(
+    ctx: JobContext,
+    runtime: Any,
+    *,
+    prompt: str,
+    latents: dict[str, Any],
+    tokenizer: Any,
+    references: list[dict[str, Any]] | None = None,
+    videos: list[dict[str, Any]] | None = None,
+    audios: list[dict[str, Any]] | None = None,
+    keyframes: list[dict[str, Any]] | None = None,
+    ref_image_size: str = "match",
+    keyframe_offset: int = 0,
+    fps: int = FPS,
+    encoder: Any = None,
+    te_backend: str = "",
+    progress: Progress | None = None,
+    cancel: Callable[[], None] | None = None,
+    tag: str = "",
+) -> dict[str, Any]:
+    """Encode one segment's prompt and hand back the CPU-side conditioning.
+
+    The series pre-encodes every segment it will render through this function
+    inside **one** text-tower residency: the 22.7 GB tower is read once for the
+    whole job instead of once per segment (it cost 33-83 s per segment when
+    each encode rebuilt it). ``encoder`` is that shared residency; without it
+    (a standalone clip) the tower is built and dropped around the encode.
+
+    Returns ``prompt`` (with the text-guide lines appended), ``context`` on the
+    CPU, the token tags the payload carries, and the counts for the log line.
+    """
+    owned = encoder is None
+    if owned:
+        encoder = runtime.build_text(
+            on_stage=lambda message, fraction: (progress or _no_progress)(
+                0.02 * fraction, "encode_text", message),
+            should_cancel=cancel or _no_cancel,
+            backend=te_backend or None,
+        )
+    try:
+        core = prepare_text_core(
+            ctx, runtime, prompt=prompt, latents=latents,
+            tokenizer=tokenizer, references=references, videos=videos,
+            audios=audios, keyframes=keyframes, ref_image_size=ref_image_size,
+            keyframe_offset=keyframe_offset, fps=fps, encoder=encoder,
+            progress=progress, cancel=cancel,
+        )
+        context = encoder.encode_prompt(core["ids"], core["spans"], core["features"])
+    finally:
+        if owned:
+            runtime.drop_text()
+    return finalize_text(ctx, core, context, tag=tag)
+
+
+def prepare_text_core(
+    ctx: JobContext,
+    runtime: Any,
+    *,
+    prompt: str,
+    latents: dict[str, Any],
+    tokenizer: Any,
+    references: list[dict[str, Any]] | None = None,
+    videos: list[dict[str, Any]] | None = None,
+    audios: list[dict[str, Any]] | None = None,
+    keyframes: list[dict[str, Any]] | None = None,
+    ref_image_size: str = "match",
+    keyframe_offset: int = 0,
+    fps: int = FPS,
+    encoder: Any,
+    progress: Progress | None = None,
+    cancel: Callable[[], None] | None = None,
+) -> dict[str, Any]:
+    """Everything ``prepare_text`` does *before* the text-tower forward.
+
+    Material prep, tokenization and the vision-tower features are per prompt; the
+    text forward is not. Splitting them lets a batch of prompts share one tower
+    residency (``OffloadTextEncoder.encode_prompt_batch``): ``core`` carries the
+    ``ids``/``spans``/``features`` that encoder needs. The caller owns ``encoder``.
+    """
+    progress = progress or _no_progress
+    cancel = cancel or _no_cancel
+    config = runtime.config
+    width, height = int(latents["width"]), int(latents["height"])
+    frame_count = int(latents["frame_count"])
+    prep = _prepare_materials(
+        config, prompt=prompt, references=references, videos=videos,
+        audios=audios, keyframes=keyframes, width=width, height=height,
+        frame_count=frame_count, audio_t=int(latents["audio_t"]),
+        ref_image_size=ref_image_size, keyframe_offset=keyframe_offset,
+        fps=fps, progress=progress, cancel=cancel,
+    )
+    items, te_items = _te_materials(
+        prep["ref_blocks"], prep["video_blocks"], prep["audio_blocks"],
+        prep["anchors"], frame_count)
+    plan = tokenizer.plan(prep["prompt"], items)
+    sizes = [vision_tokens(vision_grid(int(pixels.shape[1]), int(pixels.shape[2])))
+             for _key, pixels, _kind in te_items]
+    ids, spans = plan.expand(sizes)
+    features: list[dict[str, Any]] = []
+    vision_stats = {"encoded": 0, "cached": 0}
+    if te_items:
+        features, vision_stats = encoder.image_features(
+            te_items,
+            progress=lambda done, total: progress(
+                0.02 * done / max(total, 1), "encode_text",
+                f"encoding vision block {done}/{total}"),
+        )
+    tags = (torch.tensor(token_tags(len(ids), spans), dtype=torch.long)
+            if spans else None)
+    return {"prompt": prep["prompt"], "ids": ids, "spans": spans,
+            "features": features, "vision": vision_stats, "token_tags": tags}
+
+
+def finalize_text(ctx: JobContext, core: dict[str, Any], context: torch.Tensor,
+                  *, tag: str = "") -> dict[str, Any]:
+    """Attach the encoded context to a prepared core; the ``prepare_text`` result."""
+    fingerprint.mark(ctx.log_line, "text.out", tag, context=context, ids=len(core["ids"]))
+    return {
+        "prompt": core["prompt"], "context": context.to("cpu"),
+        "token_tags": core["token_tags"], "ids": len(core["ids"]),
+        "spans": len(core["spans"]), "vision": core["vision"],
+    }
+
+
 def render_clip(
     ctx: JobContext,
     runtime: Any,
@@ -587,38 +840,47 @@ def render_clip(
     guidance: float = 1.0,
     loras: Any = None,
     attention_backend: str = "",
+    te_backend: str = "",
+    second_model: str | None = None,
+    second_loras: Any = None,
+    second_attention_backend: str = "",
     upscale: dict[str, Any] | None = None,
     base_latents: dict[str, torch.Tensor] | None = None,
     keyframes: list[dict[str, Any]] | None = None,
     references: list[dict[str, Any]] | None = None,
     videos: list[dict[str, Any]] | None = None,
     audios: list[dict[str, Any]] | None = None,
-    ref_image_size: str | int = "match",
+    ref_image_size: str = "match",
     keyframe_offset: int = 0,
     fps: int = FPS,
     pass2: dict[str, Any] | None = None,
     material_cache: Any = None,
     continuation_factory: Callable[[dict[str, Any], torch.Tensor], Any] | None = None,
-    context_factory: Callable[[dict[str, Any]], tuple[list[dict[str, Any]],
-                                                        dict[str, Any] | None] | None] | None = None,
+    context_factory: Callable[[dict[str, Any]],
+                              tuple[list[dict[str, Any]], dict[str, Any] | None, Any] | None]
+    | None = None,
     publish: Callable[[int, torch.Tensor, torch.Tensor], None] | None = None,
-    on_pass1: Callable[[torch.Tensor, torch.Tensor], None] | None = None,
     second_pass: Callable[[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
                           tuple[Any, Callable[[int, torch.Tensor, torch.Tensor], None] | None,
-                                tuple[list[dict[str, Any]], dict[str, Any] | None] | None]]
+                                tuple[list[dict[str, Any]], dict[str, Any] | None, Any] | None]]
     | None = None,
     progress: Progress | None = None,
     cancel: Callable[[], None] | None = None,
     need_frames: bool = True,
+    tag: str = "",
+    vae: str = "video",
+    prepared_text: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Sample one clip (both passes) and decode it.
 
     ``latents`` is an :func:`~h3svc.models.latent.empty_latents` pair for the
     **sample** length.  ``continuation_factory(latents, noise_video)`` returns the
     pass-1 :class:`Continuation` (or ``None``); ``context_factory(latents)``
-    returns the pass-1 guide-mode context ``(keyframe anchors, audio ref)`` or
-    ``None``.  ``second_pass(video_up, audio, noise_video, noise_audio)`` returns
-    the pass-2 continuation, its x0 publisher and its own context rows.
+    returns the pass-1 guide-mode context ``(keyframe anchors, audio ref, pacing
+    relay)`` or ``None``.  ``second_pass(video_up, audio, noise_video, noise_audio)``
+    returns the pass-2 continuation, its x0 publisher and its own context rows.
+    The pacing relay makes every sampler step wait for the upstream segment's
+    same-step publish (director ``bus.wait(prev, step)``), guide or continue.
     ``publish(step, video_native, audio_native)`` receives the
     blended pass-1 x0 each step.  All latents handed back are native.
 
@@ -640,7 +902,12 @@ def render_clip(
     ``guidance`` is the shared cfg both passes run with. ``loras`` is the
     resolved ``(path, strength)`` list merged into this request's DiT bundle
     (``None`` = the service default set); ``attention_backend`` selects the
-    DiT attention kernel for both passes. ``pass2`` (``sigmas``
+    DiT attention kernel for pass 1. ``second_model`` / ``second_loras`` /
+    ``second_attention_backend`` are the independent pass-2 model config
+    (``None`` / ``None`` / ``""`` = follow pass 1): only a differing attention
+    kernel is accepted inside one render -- a differing checkpoint or LoRA set
+    is refused by the API for ``pair`` and runs through 仅二采, where the
+    pass-2 set is the only bundle loaded. ``pass2`` (``sigmas``
     / ``steps`` / ``seed`` / ``shift_video`` / ``shift_audio`` / ``sampler``) is
     resolved by :func:`effective_pass2`; without it the production second pass
     runs.  ``upscale`` is the API's normalized spec
@@ -648,6 +915,11 @@ def render_clip(
     ``base_latents`` (``second_stage='direct'``) skips pass 1 entirely: the
     pass-1 video/audio latents come from the pass-1 latent cache instead of
     being sampled, and only the upscale + second pass runs.
+
+    ``prepared_text`` is :func:`prepare_text`'s result for this clip: the
+    series encodes every prompt inside one text-tower residency before any card
+    starts sampling, and each segment just uploads the stored context. Without
+    it the tower is rented around this clip's encode alone.
     """
     progress = progress or _no_progress
     cancel = cancel or _no_cancel
@@ -686,57 +958,65 @@ def render_clip(
     started = monotonic()
     marker = monotonic()
 
+    # ---- the two model configurations -------------------------------------
+    # Pass 2 may run a different attention kernel on the same weights; a
+    # differing checkpoint / LoRA set is only reachable through 仅二采 (a
+    # series 'pair' with two weight sets runs its second phase as 仅二采), and
+    # that path loads the pass-2 set as its *first* and only bundle.
+    second_model = second_model or model
+    second_loras = loras if second_loras is None else second_loras
+    second_backend = second_attention_backend or attention_backend
+    pass2_only = base_latents is not None and upscale is not None
+
+    first_model, first_loras = ((second_model, second_loras) if pass2_only
+                                else (model, loras))
+    pass2_reload = (second_model != first_model
+                    or _lora_key(second_loras) != _lora_key(first_loras))
+    if pass2_reload:
+        ctx.log_line(
+            f"model config: pass1={first_model}"
+            f"+{len(_lora_key(first_loras))}lora/{attention_backend or '-'} "
+            f"pass2={second_model}+{len(_lora_key(second_loras))}lora/"
+            f"{second_backend or '-'}"
+            + (" (仅二采: loading the pass-2 config only)" if pass2_only else
+               " (a second weight set inside one render; a series 'pair' with "
+               "two sets runs as two 仅二采-style phases, so this should be "
+               "unreachable)"))
+
     # ---- materials: decode/prepare and probe the global latent disk before the
     # model bundle loads. Reference-image and keyframe-image latents are keyed
     # by file bytes + canvas + encoder identity, so a run that has seen the
     # uploads before needs neither the VAE checkpoint nor a residency.
     if material_cache is None:
         material_cache = getattr(runtime, "material_cache", None)
-    ref_blocks: list[dict[str, Any]] = []
-    video_blocks: list[dict[str, Any]] = []
-    audio_blocks: list[dict[str, Any]] = []
-    anchors: list[dict[str, Any]] = []
-    dropped: list[dict[str, Any]] = []
-    text_guides: list[dict[str, Any]] = []
-    text_lines: list[dict[str, Any]] = []
+    prep = _prepare_materials(
+        config, prompt=prompt, references=references, videos=videos,
+        audios=audios, keyframes=keyframes, width=width, height=height,
+        frame_count=frame_count, audio_t=int(latents["audio_t"]),
+        ref_image_size=ref_image_size, keyframe_offset=keyframe_offset,
+        fps=fps, progress=progress, cancel=cancel,
+    )
+    materials_prepped = prep["prepped"]
+    ref_blocks = prep["ref_blocks"]
+    video_blocks = prep["video_blocks"]
+    audio_blocks = prep["audio_blocks"]
+    anchors = prep["anchors"]
+    dropped = prep["dropped"]
+    text_guides = prep["text_guides"]
+    text_lines = prep["text_lines"]
+    prompt = prep["prompt"]
+    ref_store = prep["ref_store"]
+    disk_tag = prep["disk_tag"]
+    disk_hits = prep["disk_hits"]
     materials_meta: dict[str, Any] = {}
     encoded = {"references": 0, "videos": 0, "audios": 0, "keyframes": 0}
-    ref_store = None
-    disk_tag: dict[str, Any] | None = None
-    disk_hits = 0
-    materials_prepped = bool(references or keyframes or videos or audios)
-    if materials_prepped:
-        progress(0.01, "encode_materials", "preparing materials")
-        ref_blocks = materials.prepare_references(
-            references or [], canvas_width=width, canvas_height=height,
-            ref_image_size=ref_image_size,
-        )
-        video_blocks = materials.prepare_reference_videos(
-            videos or [], frame_count=frame_count)
-        audio_blocks = materials.prepare_reference_audios(audios or [])
-        anchors, dropped, text_guides = materials.prepare_keyframes(
-            keyframes or [], canvas_width=width, canvas_height=height,
-            frame_count=frame_count, audio_t=int(latents["audio_t"]),
-            keyframe_offset=keyframe_offset,
-        )
-        prompt, text_lines = materials.append_text_keyframes(
-            prompt, text_guides, fps=fps, frame_offset=keyframe_offset)
-        if config.cache_max_bytes > 0:
-            ref_store = refcache.RefLatentStore(config)
-            disk_tag = refcache.encoder_tag(config)
-            disk_hits = materials.probe_disk(
-                ref_store, disk_tag, ref_blocks, anchors,
-                canvas_width=width, canvas_height=height,
-                ref_image_size=ref_image_size,
-            )
-        cancel()
 
     progress(0.02, "load", "loading models")
     bundle = runtime.get(
-        model,
+        first_model,
         on_stage=lambda message, fraction: progress(0.03 + 0.13 * fraction, "load", message),
         should_cancel=cancel,
-        loras=loras,
+        loras=first_loras,
     )
     timings["load_s"] = round(monotonic() - marker, 3)
     cancel()
@@ -829,26 +1109,49 @@ def render_clip(
 
     # ---- text encoder: raw prompt text plus the material presentation ----
     marker = monotonic()
-    progress(0.22, "encode_text", "encoding prompt")
-    items, te_items = _te_materials(model, ref_blocks, video_blocks, audio_blocks, anchors, frame_count)
-    plan = bundle.tokenizer.plan(prompt, items)
-    sizes = [vision_tokens(vision_grid(int(pixels.shape[1]), int(pixels.shape[2])))
-             for _key, pixels, _kind in te_items]
-    ids, spans = plan.expand(sizes)
-    features: list[dict[str, Any]] = []
-    vision_stats = {"encoded": 0, "cached": 0}
-    if te_items:
-        features, vision_stats = bundle.text_encoder.image_features(
-            te_items,
-            progress=lambda done, total: progress(
-                0.22 + 0.02 * done / max(total, 1), "encode_text",
-                f"encoding vision block {done}/{total}"),
-        )
-    context = bundle.text_encoder.encode_prompt(ids, spans, features)
-    bundle.release_text_gpu()
+    if prepared_text is not None:
+        # the series encoded every prompt ahead on ONE shared text tower; this
+        # card only receives the CPU-side context
+        progress(0.22, "encode_text", "reusing the shared prompt encoding")
+        context = prepared_text["context"].to(device)
+        if prepared_text.get("token_tags") is not None:
+            payload["text_token_tags"] = prepared_text["token_tags"]
+        ids_len = int(prepared_text["ids"])
+        spans_count = int(prepared_text.get("spans") or 0)
+        vision_stats = prepared_text.get("vision") or {"encoded": 0, "cached": 0}
+    else:
+        progress(0.22, "encode_text", "encoding prompt")
+        items, te_items = _te_materials(
+            ref_blocks, video_blocks, audio_blocks, anchors, frame_count)
+        plan = bundle.tokenizer.plan(prompt, items)
+        sizes = [vision_tokens(vision_grid(int(pixels.shape[1]), int(pixels.shape[2])))
+                 for _key, pixels, _kind in te_items]
+        ids, spans = plan.expand(sizes)
+        features: list[dict[str, Any]] = []
+        vision_stats = {"encoded": 0, "cached": 0}
+        # pass 1 and pass 2 read the same ``context``, so the text tower (22.7 GB
+        # of host weights) is only needed until the encode returns. A series
+        # never lands here: it rents the tower once for every segment.
+        with runtime.text_encoding(
+                on_stage=lambda message, fraction: progress(
+                    0.22 + 0.02 * fraction, "encode_text", message),
+                should_cancel=cancel,
+                backend=te_backend or None) as encoder:
+            if te_items:
+                features, vision_stats = encoder.image_features(
+                    te_items,
+                    progress=lambda done, total: progress(
+                        0.22 + 0.02 * done / max(total, 1), "encode_text",
+                        f"encoding vision block {done}/{total}"),
+                )
+            context = encoder.encode_prompt(ids, spans, features)
+            fingerprint.mark(ctx.log_line, "text.out", tag, context=context, ids=len(ids))
+        if spans:
+            payload["text_token_tags"] = torch.tensor(
+                token_tags(len(ids), spans), dtype=torch.long)
+        ids_len = len(ids)
+        spans_count = len(spans)
     cancel()
-    if spans:
-        payload["text_token_tags"] = torch.tensor(token_tags(len(ids), spans), dtype=torch.long)
     for block in ref_blocks:
         # the vision tower consumed the resized pixels; the VAE latent is what
         # the pack and every sampling step need from here on
@@ -859,9 +1162,9 @@ def render_clip(
         block.pop("_qwen", None)
     timings["text_s"] = round(monotonic() - marker, 3)
     ctx.log_line(
-        f"prompt tokens: {len(ids)}"
-        + (f"; vision blocks {len(spans)} ({vision_stats['encoded']} encoded, "
-           f"{vision_stats['cached']} cached)" if spans else "")
+        f"prompt tokens: {ids_len}"
+        + (f"; vision blocks {spans_count} ({vision_stats['encoded']} encoded, "
+           f"{vision_stats['cached']} cached)" if spans_count else "")
     )
     materials_meta["vision"] = vision_stats
 
@@ -899,13 +1202,14 @@ def render_clip(
             continuation_factory({"video": video_latent, "audio": audio_latent}, noise_video)
             if continuation_factory is not None else None
         )
+        ctx_pacing = None
         if context_factory is not None:
             # guide mode: the upstream x0 tail becomes conditioning keyframes,
             # so it is appended after the material pass (and after the relay
             # published its first step) but before the first forward
             context_rows = context_factory({"video": video_latent, "audio": audio_latent})
             if context_rows:
-                ctx_anchors, ctx_audio = context_rows
+                ctx_anchors, ctx_audio, ctx_pacing = context_rows
                 # director parity: the context owns the head, so a keyframe on
                 # frame 0 cannot coexist with it (apply_motion_context drops it)
                 dropped = materials.drop_keyframes(
@@ -930,12 +1234,19 @@ def render_clip(
             video_latent, audio_latent, noise_video, noise_audio,
             float(schedule1[0]), scale,
         )
+        fingerprint.mark(ctx.log_line, "pass1.init", tag, video=video, audio=audio)
         del noise_audio, noise_video, video_latent, audio_latent
 
         def on_step(done: int, total: int, sigma: float) -> None:
             progress(0.25 + 0.27 * done / max(total, 1), "sample",
                      f"step {done}/{total} sigma={sigma:.4f}",
                      step=done, step_total=total)
+
+        def publish1(step: int, video_x0: torch.Tensor, audio_x0: torch.Tensor) -> None:
+            fingerprint.mark(ctx.log_line, "pass1.x0", tag, step=step,
+                             video=video_x0, audio=audio_x0)
+            if publish is not None:
+                publish(step, video_x0, audio_x0)
 
         marker = monotonic()
         with torch.inference_mode():
@@ -960,19 +1271,26 @@ def render_clip(
                 on_step=on_step,
                 should_cancel=cancel,
                 inpaint=continuation,
-                on_denoised=publish,
+                pacing=ctx_pacing,
+                on_denoised=publish1,
+                step_endpoints=bool(getattr(bundle.dit, "interval_time_embedding", False)),
             )
         timings["sample_s"] = round(monotonic() - marker, 3)
         cancel()
 
         base_video = video.detach().clone()
         base_audio = audio.detach().clone()
+        # Pass-1-only residency: the inpaint head and the guide context pin
+        # their own latents/noise, and pass 2 builds fresh ones. Drop them now
+        # and hand the cached blocks back so the second pass (upscaled geometry)
+        # starts from a smaller footprint.
+        continuation = None
+        ctx_pacing = None
+        if device.type == "cuda":
+            with torch.cuda.device(device):
+                torch.cuda.empty_cache()
 
-    if on_pass1 is not None:
-        # guide-mode downstream pins these exact latents; hand them over before
-        # the upscale / second pass so the chain keeps moving
-        on_pass1(base_video.detach().to("cpu", torch.float32),
-                 base_audio.detach().to("cpu", torch.float32))
+    fingerprint.mark(ctx.log_line, "pass1.out", tag, video=base_video, audio=base_audio)
 
     if upscale_info is not None:
         marker = monotonic()
@@ -984,8 +1302,13 @@ def render_clip(
             width=upscale["width"], height=upscale["height"])
         # the card must be free for the DiT forward and the VAEs
         upscaler.unload()
+        fingerprint.mark(ctx.log_line, "upscale.out", tag, video=video_up)
         timings["upscale_s"] = round(monotonic() - marker, 3)
         cancel()
+        # pass 2 resamples from these upscaled latents; the pass-1 pair has no
+        # other reader (the slot copy is the detached ``base_*`` clone)
+        video = None
+        audio = None
         ctx.log_line(
             f"upscaled latent {tuple(video_up.shape[-2:])} "
             f"(pixels {final_width}x{final_height})"
@@ -1006,9 +1329,34 @@ def render_clip(
             materials_meta["keyframes"] = [_anchor_meta(anchor) for anchor in anchors]
             cancel()
 
-        # Second pass: its own seed / sigmas / shifts (production defaults are
-        # the fixed 20240 seed and ``0.85, 0.5``); audio is re-noised from the
-        # first pass result and sampled together with the video again.
+        # Second pass: its own seed / sigmas / shifts (defaults are the fixed
+        # 20240 seed and the director's unwired three-step schedule); audio is
+        # re-noised from the first pass result and sampled together with the
+        # video again.
+        if pass2_reload:
+            # A different pass-2 checkpoint / LoRA set. The runtime keeps the
+            # pass-1 bundle's pinned host blocks (other cards may be reading
+            # them) and only gives back its card window, so this is a second
+            # slot in the same runtime, not a re-read of the first set. The VAE
+            # pair is parked and handed to the new bundle, so the decode at the
+            # end still sees the same decoders.
+            marker2 = monotonic()
+            progress(0.575, "load", "loading the second-pass model config")
+            next_bundle = runtime.get(
+                second_model,
+                on_stage=lambda message, fraction: progress(
+                    0.575 + 0.004 * fraction, "load", message),
+                should_cancel=cancel,
+                loras=second_loras,
+            )
+            timings["second_load_s"] = round(monotonic() - marker2, 3)
+            bundle = next_bundle
+            ctx.log_line(
+                f"second pass model loaded in {timings['second_load_s']:.1f}s "
+                f"({second_model}, LoRA set changed"
+                + (", attention " + second_backend if second_backend != attention_backend else "")
+                + ")")
+            cancel()
         # the upscaler hands back a CPU latent; keep the pass-2 inputs together
         # on the compute device (the series' second pass pins them too)
         pass2_video = float(pass2["shift_video"])
@@ -1037,8 +1385,9 @@ def render_clip(
         cont2, publish2, context2 = (None, None, None)
         if second_pass is not None:
             cont2, publish2, context2 = second_pass(video_up, audio_in, noise_v2, noise_a2)
+        ctx_pacing2 = None
         if context2:
-            ctx_anchors2, ctx_audio2 = context2
+            ctx_anchors2, ctx_audio2, ctx_pacing2 = context2
             dropped2 = materials.drop_keyframes(
                 payload2, lambda kf: int(kf.get("resolved_frame_index", -1)) == 0)
             if dropped2:
@@ -1053,6 +1402,7 @@ def render_clip(
         video, audio = initial_latents(
             video_up, audio_in, noise_v2, noise_a2, float(sigmas2[0]), scale2,
         )
+        fingerprint.mark(ctx.log_line, "pass2.init", tag, video=video, audio=audio)
         del video_up, noise_v2, noise_a2
         if device.type == "cuda":
             # hand the first pass's cached blocks back to this replica's driver
@@ -1064,6 +1414,12 @@ def render_clip(
             progress(0.58 + 0.26 * done / max(total, 1), "sample_second",
                      f"pass 2 step {done}/{total} sigma={sigma:.4f}",
                      step=done, step_total=total)
+
+        def publish2_fp(step: int, video_x0: torch.Tensor, audio_x0: torch.Tensor) -> None:
+            fingerprint.mark(ctx.log_line, "pass2.x0", tag, step=step,
+                             video=video_x0, audio=audio_x0)
+            if publish2 is not None:
+                publish2(step, video_x0, audio_x0)
 
         with torch.inference_mode():
             video, audio = sample_av(
@@ -1077,12 +1433,14 @@ def render_clip(
                 sampler=pass2_sampler,
                 sigmas=sigmas2,
                 guidance=guidance,
-                attention_backend=attention_backend,
+                attention_backend=second_backend,
                 seed=pass2_seed,
                 on_step=on_step2,
                 should_cancel=cancel,
                 inpaint=cont2,
-                on_denoised=publish2,
+                pacing=ctx_pacing2,
+                on_denoised=publish2_fp,
+                step_endpoints=bool(getattr(bundle.dit, "interval_time_embedding", False)),
             )
         timings["second_pass_s"] = round(monotonic() - marker, 3)
         cancel()
@@ -1103,10 +1461,12 @@ def render_clip(
         "frames": None,
         "waveform": None,
     }
+    fingerprint.mark(ctx.log_line, "pass2.out", tag, video=video, audio=audio)
     if need_frames:
         frames, waveform, decode_timings = decode_latents(
             ctx, bundle, video, audio,
-            frame_count=frame_count, progress=progress, cancel=cancel,
+            frame_count=frame_count, progress=progress, cancel=cancel, tag=tag,
+            vae=vae,
         )
         timings.update(decode_timings)
         result["frames"] = frames
@@ -1131,35 +1491,62 @@ def run_generate(ctx: JobContext, params: dict[str, Any]) -> dict[str, Any]:
         raise ValueError(f"canvas {width}x{height} must be a multiple of 32 on both axes")
     latents = empty_latents(width, height, effective["num_frames"])
     runtime = ctx.app_runtime
+    second = second_config(params)
+    loras = params.get("loras")
+    second_loras = loras if second["loras"] is None else second["loras"]
+    second_backend = second["attention_backend"] or effective["attention_backend"]
 
     started = monotonic()
     marker = monotonic()
     ctx.progress(1, "load", "loading models")
+    # 仅二采 samples nothing in pass 1, so its identity is the pass-2 config;
+    # anything else keys the render on the pass-1 weights it actually starts from
+    identity_model, identity_loras = ((second["model"], second_loras)
+                                      if effective["second_stage"] == "direct"
+                                      and effective["upscale"] is not None
+                                      else (model, loras))
     bundle = runtime.get(
-        model,
+        identity_model,
         on_stage=lambda message, fraction: ctx.progress(2 + 16 * fraction, "load", message),
         should_cancel=ctx.check_cancelled,
-        loras=params.get("loras"),
+        loras=identity_loras,
     )
     load_s = round(monotonic() - marker, 3)
     ctx.check_cancelled()
+    dtype = bundle.dit.dtype
 
     upscale_spec = effective["upscale"]
     second_stage = effective["second_stage"]
 
-    fingerprints = dict(bundle.fingerprints)
+    def _same_config(a_model: str, a_loras: Any, b_model: str, b_loras: Any) -> bool:
+        return a_model == b_model and _lora_key(a_loras) == _lora_key(b_loras)
+
+    first_fingerprints = (dict(bundle.fingerprints)
+                          if _same_config(identity_model, identity_loras, model, loras)
+                          else runtime.identity(model, loras).fingerprints)
+    if _same_config(model, loras, second["model"], second_loras):
+        second_fingerprints = dict(first_fingerprints)
+        fingerprints = dict(first_fingerprints)
+    else:
+        second_fingerprints = (dict(bundle.fingerprints)
+                               if _same_config(identity_model, identity_loras,
+                                               second["model"], second_loras)
+                               else runtime.identity(second["model"], second_loras).fingerprints)
+        # both DiTs shape the deliverable: record the pair, the pass-1 one under
+        # its own key so a pass-1-only identity never picks it up
+        fingerprints = dict(second_fingerprints)
+        fingerprints["dit_first"] = first_fingerprints["dit"]
+        fingerprints["dit_second"] = second_fingerprints["dit"]
     if upscale_spec is not None:
         fingerprints["latent_upscaler"] = runtime.upscaler_fingerprint()
-    key = cache_key(config, effective, latents, fingerprints, bundle.dit.dtype)
+    key = cache_key(config, effective, latents, fingerprints, dtype)
     cache_dir = config.cache_dir / "results" / key
     disk_cache = config.cache_max_bytes > 0
 
     # The pass-1 identity is the pass-1 half of ``effective`` (no pass-2 knobs, no
     # upscale) and no upscaler fingerprint: the upscaler never touches pass 1,
     # so a changed upscale target must not strand an otherwise valid entry.
-    base_fingerprints = {name: value for name, value in fingerprints.items()
-                         if name != "latent_upscaler"}
-    base_id = base_key(config, effective, latents, base_fingerprints, bundle.dit.dtype)
+    base_id = base_key(config, effective, latents, first_fingerprints, dtype)
     # known before the render: the pass-2 grid is the upscale target, so the hit
     # path can tell whether a delivered clip's stage latents still exist
     upscale_info = (_upscale_info(upscale_spec, latents, effective["pass2"])
@@ -1167,7 +1554,7 @@ def run_generate(ctx: JobContext, params: dict[str, Any]) -> dict[str, Any]:
     second_id = (second_key(
         config, effective, latents,
         (1, latents["video"].shape[1], *upscale_info["latent"]),
-        fingerprints, bundle.dit.dtype)
+        second_fingerprints, dtype)
         if upscale_info is not None else None)
 
     if disk_cache:
@@ -1238,8 +1625,12 @@ def run_generate(ctx: JobContext, params: dict[str, Any]) -> dict[str, Any]:
         sampler=effective["sampler"],
         scheduler=effective["scheduler"],
         guidance=effective["guidance"],
-        loras=params.get("loras"),
+        loras=loras,
         attention_backend=effective["attention_backend"],
+        te_backend=effective.get("te_backend") or getattr(config, "te_backend", "native"),
+        second_model=second["model"],
+        second_loras=second_loras,
+        second_attention_backend=second_backend,
         upscale=upscale_spec,
         base_latents=base,
         keyframes=params.get("keyframes") or [],
@@ -1253,6 +1644,7 @@ def run_generate(ctx: JobContext, params: dict[str, Any]) -> dict[str, Any]:
         progress=lambda fraction, stage, message, **extra: ctx.progress(
             2 + 92 * fraction, stage, message, **extra),
         cancel=ctx.check_cancelled,
+        vae=params.get("vae") or "video",
     )
     timings = dict(rendered["timings"])
     timings["load_s"] = load_s
@@ -1276,11 +1668,11 @@ def run_generate(ctx: JobContext, params: dict[str, Any]) -> dict[str, Any]:
                 "latents": {"video": list(rendered["base_video"].shape),
                             "audio": list(rendered["base_audio"].shape),
                             "frame_count": latents["frame_count"]},
-                "checkpoints": base_fingerprints,
+                "checkpoints": first_fingerprints,
             }, "pass-1")
     if rendered["upscale"] is not None:
         second_id = second_key(config, effective, latents, rendered["video"].shape,
-                               fingerprints, bundle.dit.dtype)
+                               second_fingerprints, dtype)
         latent_cache["pass2"] = {"key": second_id, "cached": False}
         if disk_cache:
             latent_cache["pass2"]["cached"] = _cache_latent(
@@ -1293,7 +1685,7 @@ def run_generate(ctx: JobContext, params: dict[str, Any]) -> dict[str, Any]:
                                 "audio": list(rendered["audio"].shape),
                                 "frame_count": latents["frame_count"]},
                     "upscale": rendered["upscale"],
-                    "checkpoints": fingerprints,
+                    "checkpoints": second_fingerprints,
                 }, "pass-2")
     # every stage latent is on disk now and the deliverable is decoded; drop the
     # card copies so the next clip starts from a clean allocator

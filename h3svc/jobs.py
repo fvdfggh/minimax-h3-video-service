@@ -7,7 +7,7 @@ import logging
 import threading
 import traceback
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 import torch
 
@@ -206,6 +206,30 @@ class JobManager:
                 queue.task_done()
                 if self._pending[index] == 0 and not self._claims.get(index):
                     self._release_gpu_cache(index)
+                if not self.config.keep_models:
+                    self._release_idle_models()
+
+    def _release_idle_models(self) -> None:
+        """Hand back the pinned DiT/text weights once the queue is drained.
+
+        Nothing in the pipeline reads the DiT or the text tower again before
+        the next job, and an idle pool keeps ~42 GB pinned (18 GB DiT + 23 GB
+        text tower). The VAE pair is parked, not freed, exactly like the
+        director's ``vae_pool.park_all``: its host copy stays, so a cold decode
+        does not re-read 3.4 GB. Runs on the loop with no await between the
+        idle check and the drops, so a submission cannot slip in and have its
+        weights freed under it. ``--keep-models`` skips this to keep the next
+        job warm.
+        """
+        if self.current_job is not None or self.queue_size:
+            return
+        pools = {id(handle.pool): handle.pool for handle in self.runtimes
+                 if getattr(handle, "pool", None) is not None}
+        released = sum(pool.release_idle() for pool in pools.values())
+        if released:
+            log.info("queue drained: released the DiT of %d idle replica(s); "
+                     "VAE pairs stay parked in host RAM", released)
+
 
     def _release_gpu_cache(self, index: int) -> None:
         """Hand the allocator's reserved blocks back once a card goes idle.
@@ -296,9 +320,18 @@ class JobManager:
         """
         call = functools.partial(fn, *args, **kwargs)
         assert self._loop is not None, "JobManager.start() has not run"
-        return await self._loop.run_in_executor(
-            self._executors[index], self._bind_device(index, call),
-        )
+        runtime = getattr(self.runtimes[index], "runtime", self.runtimes[index])
+        # marks the card busy for the pool's signature switch: dropping the
+        # shared pinned weights under a live sampler is not recoverable
+        if runtime is not None and hasattr(runtime, "begin_use"):
+            runtime.begin_use()
+        try:
+            return await self._loop.run_in_executor(
+                self._executors[index], self._bind_device(index, call),
+            )
+        finally:
+            if runtime is not None and hasattr(runtime, "end_use"):
+                runtime.end_use()
 
     def _bind_device(self, index: int, call: Callable[[], Any]) -> Callable[[], Any]:
         device = self._devices[index]
@@ -309,3 +342,85 @@ class JobManager:
             return call()
 
         return run
+
+    # ------------------------------------------------------------------
+    # prewarm: host-side DiT preparation that overlaps the prompt phase
+    # ------------------------------------------------------------------
+    def prewarm_dit(
+        self,
+        anchor: int,
+        model: str,
+        loras: Any = None,
+        should_cancel: Callable[[], None] | None = None,
+    ) -> dict[int, bool]:
+        """Construct every replica's DiT shell ahead of sampling (blocking).
+
+        Must run off the card workers -- the series hands it to a background
+        thread while the prompt phase encodes on all cards. No GPU work, no
+        pinned memory and no LoRA merge happen here.
+        """
+        pool = getattr(self.runtimes[anchor], "pool", None)
+        if pool is not None:
+            return pool.prewarm_dit(anchor, model, loras, should_cancel)
+        runtime = getattr(self.runtimes[anchor], "runtime", self.runtimes[anchor])
+        return {anchor: runtime.prewarm_dit(model, loras, should_cancel=should_cancel)}
+
+    def drop_prewarm(self) -> int:
+        dropped = 0
+        seen: set[int] = set()
+        for handle in self.runtimes:
+            pool = getattr(handle, "pool", None)
+            if pool is not None:
+                if id(pool) in seen:
+                    continue
+                seen.add(id(pool))
+                dropped += pool.drop_prewarm()
+                continue
+            runtime = getattr(handle, "runtime", handle)
+            if runtime is not None and hasattr(runtime, "drop_prewarm"):
+                dropped += int(runtime.drop_prewarm())
+        return dropped
+
+    def flush_text_hosts(self) -> None:
+        """Return the detached text tower's pinned pages to the OS (pool-wide).
+
+        The pool only detaches when the last encode releases the tower; the
+        ``cudaHostFree`` storm that follows is paid here, in the sampling
+        window, instead of in front of the DiT merge.
+        """
+        seen: set[int] = set()
+        for handle in self.runtimes:
+            pool = getattr(handle, "pool", None)
+            if pool is None or id(pool) in seen:
+                continue
+            seen.add(id(pool))
+            pool.flush_text_hosts()
+
+    def release_dit_hosts(self, devices: Sequence[str] | None = None) -> int:
+        """Hand this job's DiT checkpoints back to the OS once sampling is over.
+
+        Blocking (the host free is a multi-second ``cudaHostFree`` storm), so
+        the series dispatches it to a thread. ``devices`` limits the drop to
+        the cards the job rendered on -- see ``ReplicaPool.release_dit_host``.
+        """
+        wanted = None if devices is None else {str(device) for device in devices}
+        freed = 0
+        seen: set[int] = set()
+        for handle in self.runtimes:
+            pool = getattr(handle, "pool", None)
+            if pool is not None:
+                if id(pool) in seen:
+                    continue
+                seen.add(id(pool))
+                freed += int(pool.release_dit_host(devices))
+                continue
+            runtime = getattr(handle, "runtime", handle)
+            release = getattr(runtime, "release_dit_host", None)
+            if release is None:
+                continue
+            if wanted is not None:
+                device = getattr(handle, "device", None) or getattr(runtime, "device", None)
+                if device is None or str(device) not in wanted:
+                    continue
+            freed += int(bool(release()))
+        return freed

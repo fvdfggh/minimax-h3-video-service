@@ -10,10 +10,17 @@ are carried across the seam:
    An audio tail is pinned by a cosine ramp; the video tail is pinned by the
    taper weights of :func:`prefix_token_weights`.
 
-2. **The live x0.**  For as long as the upstream segment is still sampling, the
-   prefix is refreshed from its latest published x0 every step
-   (:meth:`Continuation.refresh`).  Only the video stream is refreshed; the
-   audio tail is written once.
+2. **Per-step head refresh against the live x0.**  ``continue`` waits on the
+   upstream's published x0 (:meth:`Continuation.pace`) and then writes the
+   upstream's **newest** x0 whose step is **not lower than the current step**
+   into the head, every single sampler step.  The relay barrier guarantees that
+   lower bound (``upstream_steps >= step``); the take has no upper bound, so an
+   upstream that ran ahead supplies its fresher x0.  This is the director's
+   per-step ``H3MG_PREFIX_REFRESH`` / ``sampler_relay.refresh_video_prefix``:
+   the head no longer freezes on the cold-start snapshot.  The cone taper
+   ``denoise_mask`` still mixes the written head back, exactly like
+   ``KSamplerX0Inpaint`` after ``apply_latent_continue``.  ``guide`` waits the
+   same way and writes nothing (its anchors are keyframes, not a latent head).
 
 The per-step arithmetic mirrors ComfyUI's ``KSamplerX0Inpaint`` and
 ``MiniMaxH3.scale_latent_inpaint`` exactly (see :func:`h3svc.sampling.sample_av`):
@@ -64,6 +71,37 @@ VISUAL_COND_TIMESTEP = 0.999
 #: ``H3MG_X0_STEP_LAG`` in the director. 1 = a downstream step ``k`` needs the
 #: upstream's ``k``-th published x0 ("reference step >= current step").
 DEFAULT_X0_LAG = 1
+
+#: ``H3MG_X0_LAG=成品`` (director ``X0_LAG_FINAL``): the join waits for the
+#: upstream's **finished** x0 instead of a fixed lead.  Multi-card output then
+#: equals the single-card render bit for bit -- at the price of serial segments.
+X0_LAG_FINAL = -1
+
+#: Words the director maps to :data:`X0_LAG_FINAL` (case-insensitive).
+X0_LAG_FINAL_WORDS = ("auto", "final", "full", "step", "done", "成品", "-1")
+
+
+def normalize_x0_lag(raw: Any) -> int:
+    """Director's ``x0_lag()``: always a positive wavefront lag (parallel).
+
+    「成品/final/-1」类词一律折成 :data:`DEFAULT_X0_LAG` 的逐步骤波前——取上游
+    **最新的** x0（「最近一步不低于该步、无论是否成品」），不阻塞、不串行。原来
+    的 ``X0_LAG_FINAL`` 单卡串行臂已删除，段间引导只保留这一条并行机制。
+    """
+    if isinstance(raw, bool):
+        return DEFAULT_X0_LAG
+    if isinstance(raw, int):
+        return raw if raw >= 1 else DEFAULT_X0_LAG
+    text = str(raw if raw is not None else "").strip()
+    if text.lower() in X0_LAG_FINAL_WORDS:
+        return DEFAULT_X0_LAG
+    if not text:
+        return DEFAULT_X0_LAG
+    try:
+        return normalize_x0_lag(int(text))
+    except (TypeError, ValueError):
+        log.warning("x0_lag=%r is not an integer -> %d (parallel)", raw, DEFAULT_X0_LAG)
+        return DEFAULT_X0_LAG
 
 #: The director's two continuity strategies: ``guide`` (default) pins the tail as
 #: conditioning keyframes and trims the decoded head; ``continue`` writes the
@@ -212,9 +250,12 @@ def audio_prefix_mask(audio_t: int, pin_ticks: int, *, device, dtype=torch.float
     mask[..., :n] = 0.0
     release = min(AUDIO_SOFT_RELEASE_TICKS, n)
     if release >= 1:
-        idx = torch.arange(1, release + 1, device=device, dtype=torch.float32)
+        # The director builds this ramp on CPU (the node's latent is host-side
+        # there); CPU and CUDA ``cos`` disagree by 1 ulp at idx 1 and 3, and the
+        # blend reads the raw value, so keep the host rounding to stay bit-exact.
+        idx = torch.arange(1, release + 1, dtype=torch.float32)
         ramp = 0.5 - 0.5 * torch.cos(math.pi * idx / float(release))
-        mask[..., n - release:n] = ramp.view(1, 1, 1, -1)
+        mask[..., n - release:n] = ramp.view(1, 1, 1, -1).to(device=mask.device)
     return mask.to(dtype)
 
 
@@ -226,17 +267,27 @@ class X0Relay:
     moved to CPU (the two segments usually sit on different cards) and the
     consumer copies it to its own device.
 
-    Pacing: a consumer at step ``k`` (1-based) waits until ``k`` snapshots have
-    been published, so the reference frame is never *older* than the current
-    step (``H3MG_X0_STEP_LAG=1``).  When the upstream has finished, all waits
-    return immediately and the last snapshot is the finished latent.
+    Two director primitives, ported verbatim:
+
+    * **The barrier.** A consumer at step ``k`` (1-based) first waits for the
+      upstream to have published ``k + lag - 1`` snapshots -- ``bus.wait`` plus
+      ``H3MG_X0_STEP_LAG`` in the director.  With ``lag = X0_LAG_FINAL`` the
+      barrier is the upstream's completion instead (``x0_tap.wait_final``).
+    * **The take.** It then returns the upstream's **newest** snapshot
+      (``x0_tap.take()``), with no upper bound: if the upstream ran ahead, the
+      downstream gets the fresher x0, exactly like the director.  Only one
+      snapshot is retained per relay, also like ``x0_tap``.
+
+    The director's parallel arm is therefore timing-dependent by construction
+    ("前缀随竞态漂移"); the bitwise-single-card arm is ``X0_LAG_FINAL``, where
+    the barrier and the take both land on the finished latent.
     """
 
     def __init__(self, lag: int = DEFAULT_X0_LAG) -> None:
-        self.lag = max(0, int(lag))
+        # parallel wavefront only: the下游取上游最新 x0, 不进入「等成品」串行臂
+        self.lag = max(1, int(lag))
         self._cond = threading.Condition()
-        self._video: Optional[torch.Tensor] = None
-        self._audio: Optional[torch.Tensor] = None
+        self._snap: Optional[tuple[torch.Tensor, torch.Tensor]] = None
         self._steps = 0
         self._closed = False
         self._error: Optional[BaseException] = None
@@ -246,14 +297,16 @@ class X0Relay:
         v = video_x0.detach().to("cpu", torch.float32)
         a = audio_x0.detach().to("cpu", torch.float32)
         with self._cond:
-            self._video, self._audio = v, a
             self._steps += 1
+            self._snap = (v, a)
             self._cond.notify_all()
 
     def close(self, error: Optional[BaseException] = None) -> None:
         with self._cond:
             self._closed = True
-            self._error = error
+            # first failure wins: a later bare close must not hide it
+            if error is not None:
+                self._error = error
             self._cond.notify_all()
 
     def wait(
@@ -262,22 +315,36 @@ class X0Relay:
         *,
         should_cancel: Optional[Callable[[], None]] = None,
     ) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
-        """Block until the upstream has published enough for ``step`` (1-based); latest wins."""
-        need = max(1, int(step) + self.lag - 1)
+        """Director barrier, then ``take()``: wait for ``step + lag - 1``
+        publishes (or the upstream's completion when ``lag`` is FINAL), then
+        return the newest published snapshot."""
+        return self.wait_step(step, should_cancel=should_cancel)[0]
+
+    def wait_step(
+        self,
+        step: int,
+        *,
+        should_cancel: Optional[Callable[[], None]] = None,
+    ) -> tuple[Optional[tuple[torch.Tensor, torch.Tensor]], int]:
+        """Same barrier/take, plus how many x0 the upstream had published when
+        the snapshot was taken (i.e. which step the take landed on)."""
+        final = self.lag == X0_LAG_FINAL
+        want = 1 if final else max(1, int(step) + self.lag - 1)
         with self._cond:
-            while not self._closed and self._steps < need:
+            while True:
+                if self._error is not None:
+                    raise RuntimeError(
+                        f"upstream segment failed: {self._error}") from self._error
+                if self._closed or (not final and self._steps >= want):
+                    break
                 if should_cancel is not None:
                     should_cancel()
                 self._cond.wait(0.05)
-            if self._error is not None:
-                raise RuntimeError(f"upstream segment failed: {self._error}") from self._error
-            if self._video is None:
-                return None
-            return self._video, self._audio
+            return self._snap, self._steps
 
 
 class Continuation:
-    """The pinned head of one segment plus its live refresh source."""
+    """The pinned head of one segment plus its step-pacing source."""
 
     def __init__(
         self,
@@ -292,6 +359,9 @@ class Continuation:
         audio_scale: float,
         relay: Optional[X0Relay] = None,
         write_head: bool = True,
+        tail_start: int = 0,
+        head_from: int = 0,
+        head_to: int = 0,
     ) -> None:
         self.latent_video = latent_video
         self.latent_audio = latent_audio
@@ -303,6 +373,11 @@ class Continuation:
         self.audio_scale = float(audio_scale)
         self.relay = relay
         self.write_head = bool(write_head)
+        # upstream-tail slice written into the head at cold start; ``pace``
+        # rewrites the same slice every step from the upstream's newest x0
+        self._tail_start = int(tail_start)
+        self._head_from = int(head_from)
+        self._head_to = int(head_to)
         self._audio_raw: Optional[torch.Tensor] = None
         self._audio_q: Optional[torch.Tensor] = None
 
@@ -313,26 +388,40 @@ class Continuation:
     def video_prefix(self) -> torch.Tensor:
         return self.latent_video[:, :, : self.prefix_steps]
 
-    def refresh(self, step: int, *, should_cancel: Optional[Callable[[], None]] = None) -> None:
-        """Copy the upstream's latest video x0 tail into our head (video only)."""
+    def pace(self, step: int, *, should_cancel: Optional[Callable[[], None]] = None) -> None:
+        """Take the upstream's newest x0 (step ``>= step``) and write the head.
+
+        Every sampler step the relay's barrier guarantees the upstream has
+        published an x0 whose step is **not lower than this step**; the take is
+        the newest such snapshot.  We copy its tail into the live head
+        ``[head_from:head_to]``, so the seam follows the upstream instead of
+        freezing on the cold-start snapshot -- the director's r315
+        ``H3MG_PREFIX_REFRESH`` / ``sampler_relay.refresh_video_prefix``.  The
+        cone ``denoise_mask`` still mixes it back, like ``apply_latent_continue``.
+        """
         if self.relay is None:
             return
         snap = self.relay.wait(step, should_cancel=should_cancel)
-        if snap is None:
+        if snap is not None:
+            self._write_head(snap[0])
+
+    def _write_head(self, up_video: torch.Tensor) -> None:
+        """Copy the upstream tail into the live head in place (native units)."""
+        if up_video is None:
             return
-        up = snap[0]
-        n = min(self.prefix_steps, int(self.latent_video.shape[2]), int(up.shape[2]))
-        if n < 1:
+        up = up_video
+        if up.ndim == 4:
+            up = up.unsqueeze(0)
+        tail_start, head_from, head_to = self._tail_start, self._head_from, self._head_to
+        if head_to <= head_from:
             return
-        src = up[:, :, int(up.shape[2]) - n:]
-        dst = self.latent_video[:, :, :n]
-        if tuple(src.shape) != tuple(dst.shape):
-            # resize is never right for latents; refuse loudly instead of guessing
-            raise RuntimeError(
-                f"continuation relay shape mismatch: upstream tail {tuple(src.shape)} "
-                f"vs target head {tuple(dst.shape)}"
-            )
-        dst.copy_(src.to(device=dst.device, dtype=dst.dtype))
+        up_t = int(up.shape[2])
+        take = min(head_to, up_t - tail_start)
+        if take <= head_from:
+            return
+        self.latent_video[:, :, head_from:take] = up[
+            :, :, tail_start + head_from : tail_start + take
+        ].to(device=self.latent_video.device, dtype=self.latent_video.dtype)
 
     def video_mask(self, sigma: float) -> torch.Tensor:
         weights = live_prefix_weights(self.prefix_steps, float(sigma), self.schedule, self.seam_min)
@@ -452,6 +541,9 @@ def build_continuation(
         audio_scale=audio_scale,
         relay=relay,
         write_head=write_head,
+        tail_start=start,
+        head_from=w_start,
+        head_to=t_tail,
     )
 
 

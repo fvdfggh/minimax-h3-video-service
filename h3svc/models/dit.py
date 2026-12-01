@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import threading
 from typing import Any
 
@@ -27,12 +28,20 @@ import torch.nn.functional as F
 
 import comfy_kitchen as ck
 
+from .. import fwd_probe as _probe
 from ..kernels import sol_sm75
 
 FRAME_PER_TOKEN = (1, 4, 4, 4, 4)
 FRAME_RESCALE = 5.0 / 3.0
 VISUAL_COND_TIMESTEP = 0.999
 AUDIO_COND_TIMESTEP = 1.0
+
+#: ``H3SVC_BLOCK_PROBE=1``: log a per-block fingerprint of ``h`` after each block,
+#: so it can be lined up against the director's per-block ``RB`` probe.  Gated,
+#: default off; only the digest is printed, no arithmetic is touched.
+_BLOCK_PROBE = str(os.environ.get("H3SVC_BLOCK_PROBE", "") or "").strip().lower() not in (
+    "", "0", "false", "off", "no")
+_BLOCK_FWD = [0]
 
 CONVROT_GROUPSIZE = 256
 
@@ -285,6 +294,14 @@ class Attention(nn.Module):
 
     def forward(self, x, rope_freqs=None):
         s = x.shape[0]
+        chunk = activation_chunk()
+        # Only the Star7 fp16 blocks can be sliced bit-exactly: they run Sol on
+        # one contiguous fp16 q/k/v set.  The fp32 token-refiner attention falls
+        # back to plain SDPA on fp32 tensors, so slicing it into fp16 buffers
+        # would change the bits (measured: c<=2048 made the refiner's 3387-row
+        # sequence chunk while c>=4096 left it whole, and only the former diverged).
+        if chunk and chunk < s and self.fp16_exact and x.dtype == torch.float16:
+            return self._forward_chunked(x, rope_freqs, chunk)
         q, k, v = self.qkv_proj(x).split(self.heads * self.head_dim, dim=-1)
         if rope_freqs is not None:
             q = q.view(1, s, self.heads, self.head_dim)
@@ -317,6 +334,57 @@ class Attention(nn.Module):
             return out
         return self.out_proj(out)
 
+    def _forward_chunked(self, x, rope_freqs, chunk: int):
+        """Star7 activation-chunked attention (same math, smaller transients).
+
+        The projection output, the RoPE input and the out_proj input are
+        row-local; only Sol needs the whole sequence, so one contiguous fp16
+        q/k/v set is filled a slice at a time and the chunk-sized buffers are
+        released before the next slice.  Row-local INT8 GEMMs and in-place RoPE
+        give the same bits as the unchunked graph.
+        """
+        s = x.shape[0]
+        heads, dim = self.heads, self.head_dim
+        inner = heads * dim
+        qa = torch.empty((1, heads, s, dim), dtype=torch.float16, device=x.device)
+        ka = torch.empty_like(qa)
+        va = torch.empty_like(qa)
+        rot = rope_freqs.shape[-3] * 2 if rope_freqs is not None else 0
+        for lo in range(0, s, chunk):
+            hi = min(s, lo + chunk)
+            q, k, v = self.qkv_proj(x[lo:hi]).split(inner, dim=-1)
+            if rope_freqs is not None:
+                q = q.view(1, hi - lo, heads, dim)
+                k = k.view(1, hi - lo, heads, dim)
+                freqs = rope_freqs[:, lo:hi]
+                if not freqs.is_contiguous():
+                    freqs = freqs.contiguous()
+                q, k = ck.rms_rope_split_half_(
+                    q,
+                    k,
+                    freqs,
+                    self.q_norm.weight.to(q.dtype),
+                    self.k_norm.weight.to(k.dtype),
+                    epsilon=self.qk_eps,
+                    rot_dim=rot,
+                )
+                q, k = q[0], k[0]
+            else:
+                q = self.q_norm(q.view(hi - lo, heads, dim))
+                k = self.k_norm(k.view(hi - lo, heads, dim))
+            qa[0, :, lo:hi] = q.transpose(0, 1)
+            ka[0, :, lo:hi] = k.transpose(0, 1)
+            va[0, :, lo:hi] = v.view(hi - lo, heads, dim).transpose(0, 1)
+        out = _sdpa(qa, ka, va, quantized_qkv=self.qkv_proj.is_int8)
+        out = out.squeeze(0).transpose(0, 1).reshape(s, inner)
+        hidden = self.out_proj.out_features
+        res = torch.empty((s, hidden), dtype=torch.float32, device=x.device)
+        for lo in range(0, s, chunk):
+            hi = min(s, lo + chunk)
+            res[lo:hi] = self.out_proj(
+                (out[lo:hi] / K_OUT_PROJ).to(torch.float16)).to(torch.float32).mul_(K_OUT_PROJ)
+        return res
+
 
 # Below this length the int8 quantizer costs more than the int8 GEMM saves.
 # Measured on the T10 against fp16 SDPA: 1.05k tokens 0.44x, 8.2k 3.1x, 25.5k 3.5x.
@@ -337,6 +405,22 @@ def _sol_sink() -> tuple[int, int] | None:
 
 def _set_sol_sink(sink: tuple[int, int] | None) -> None:
     _SOL_STATE.sink = sink
+
+
+# Star7 activation chunks: the QKV projection, RoPE and out_proj input are
+# row-local, so they can run a slice of tokens at a time; Sol still receives
+# one contiguous fp16 q/k/v set for the whole sequence.  0 keeps the unchunked
+# graph.  The window solve picks the value per forward on the forwarding
+# thread, which is why it is thread-local (replicas forward concurrently).
+_CHUNK_STATE = threading.local()
+
+
+def set_activation_chunk(rows: int | None) -> None:
+    _CHUNK_STATE.rows = max(0, int(rows or 0))
+
+
+def activation_chunk() -> int:
+    return int(getattr(_CHUNK_STATE, "rows", 0) or 0)
 
 
 def set_attention_backend(name: str | None) -> None:
@@ -437,11 +521,12 @@ class MLP(nn.Module):
         if not self.fp16_exact or x.dtype != torch.float16:
             return self.fc2(_swiglu(self.fc1(x)))
         rows = x.shape[0]
-        if rows <= MLP_CHUNK_ROWS:
+        chunk = min(MLP_CHUNK_ROWS, activation_chunk() or MLP_CHUNK_ROWS)
+        if rows <= chunk:
             return self._forward_fp16(x)
         out = torch.empty(rows, self.fc2.out_features, dtype=torch.float32, device=x.device)
-        for start in range(0, rows, MLP_CHUNK_ROWS):
-            out[start:start + MLP_CHUNK_ROWS] = self._forward_fp16(x[start:start + MLP_CHUNK_ROWS])
+        for start in range(0, rows, chunk):
+            out[start:start + chunk] = self._forward_fp16(x[start:start + chunk])
         return out
 
     def _forward_fp16(self, x):
@@ -463,6 +548,28 @@ class AdalnProj(nn.Module):
 
     def forward(self, t_emb):
         x = self.linear(F.silu(t_emb) if self.apply_silu else t_emb)
+        x = x.view(x.shape[0] * self.modalities, self.expand * self.hidden)
+        return x.chunk(self.expand, dim=-1)
+
+
+class LowRankAdalnProj(nn.Module):
+    """``linear_2(linear_1(silu(t_emb)))``: the H3-Tiny pruned modulation.
+
+    Same output layout as :class:`AdalnProj`; only the projection is factored
+    through a rank bottleneck (8 for the 17B students).
+    """
+
+    def __init__(self, t_dim, hidden, expand, modalities, rank, apply_silu=True, dtype=None) -> None:
+        super().__init__()
+        self.expand = expand
+        self.modalities = modalities
+        self.hidden = hidden
+        self.apply_silu = apply_silu
+        self.linear_1 = Linear(t_dim, int(rank), bias=True, dtype=dtype)
+        self.linear_2 = Linear(int(rank), expand * hidden * modalities, bias=True, dtype=dtype)
+
+    def forward(self, t_emb):
+        x = self.linear_2(self.linear_1(F.silu(t_emb) if self.apply_silu else t_emb))
         x = x.view(x.shape[0] * self.modalities, self.expand * self.hidden)
         return x.chunk(self.expand, dim=-1)
 
@@ -510,13 +617,18 @@ class TokenRefiner(nn.Module):
 
 class DiTBlock(nn.Module):
     def __init__(self, hidden, heads, head_dim, ffn, t_dim, eps, qk_eps,
-                 apply_silu=True, adaln_dtype=None, dtype=None, fp16_exact=False) -> None:
+                 apply_silu=True, adaln_dtype=None, dtype=None, fp16_exact=False,
+                 adaln_rank: int = 0) -> None:
         super().__init__()
         self.norm1 = RMSNorm(hidden, eps, dtype=dtype)
         self.norm2 = RMSNorm(hidden, eps, dtype=dtype)
         self.attn = Attention(hidden, heads, head_dim, qk_eps, dtype=dtype, fp16_exact=fp16_exact)
         self.mlp = MLP(hidden, ffn, dtype=dtype, fp16_exact=fp16_exact)
-        self.adaln_proj = AdalnProj(t_dim, hidden, 6, 3, apply_silu=apply_silu, dtype=adaln_dtype)
+        if adaln_rank:
+            self.adaln_proj = LowRankAdalnProj(t_dim, hidden, 6, 3, adaln_rank,
+                                               apply_silu=apply_silu, dtype=adaln_dtype)
+        else:
+            self.adaln_proj = AdalnProj(t_dim, hidden, 6, 3, apply_silu=apply_silu, dtype=adaln_dtype)
         self.fp16_exact = fp16_exact
 
     def forward(self, x, t_emb, mod_segments, rope_freqs):
@@ -536,6 +648,11 @@ class DiTBlock(nn.Module):
         return _mod_gate(x, gate_mlp, self.mlp(h), mod_segments)
 
 
+# Star7's final-layer tile (nodes.py: "final layer has no user knob", hard-coded
+# 4096).  Must match for a byte-identical head GEMM.
+FINAL_CHUNK_TOKENS = 4096
+
+
 class FinalLayer(nn.Module):
     def __init__(self, hidden, t_dim, video_dim, audio_dim, eps, apply_silu=True, adaln_dtype=None, dtype=None) -> None:
         super().__init__()
@@ -545,14 +662,37 @@ class FinalLayer(nn.Module):
         self.video_out = Linear(hidden, video_dim, bias=True, dtype=torch.float32)
         self.audio_out = Linear(hidden, audio_dim, bias=True, dtype=torch.float32)
 
+    def _head(self, head, x, seg, shift, scale):
+        # The director's Star7 final layer tiles the head GEMM at 4096 rows.  A
+        # full-M fp32 GEMM and the M-tiled one pick different cuBLAS kernels on
+        # sm75 and differ in the low bits on ~95% of elements, so the tiling has
+        # to be reproduced to stay byte-identical.
+        a, b, row = seg
+        total = b - a
+        if total <= FINAL_CHUNK_TOKENS:
+            y = (self.norm(x[a:b]) * (1.0 + _mod_row(scale, row, scale.dtype))
+                 + _mod_row(shift, row, shift.dtype)).to(torch.float32)
+            return head(y)
+        out = None
+        start = a
+        while start < b:
+            end = min(start + FINAL_CHUNK_TOKENS, b)
+            r = row
+            if torch.is_tensor(row) and row.dim() > 0 and int(row.numel()) == total:
+                r = row[start - a:end - a]
+            y = (self.norm(x[start:end]) * (1.0 + _mod_row(scale, r, scale.dtype))
+                 + _mod_row(shift, r, shift.dtype)).to(torch.float32)
+            o = head(y)
+            if out is None:
+                out = torch.empty((total,) + tuple(o.shape[1:]), dtype=o.dtype, device=o.device)
+            out[start - a:end - a].copy_(o)
+            start = end
+        return out
+
     def forward(self, x, t_emb, video_seg, audio_seg):
         shift, scale = self.adaln_proj(t_emb)
-
-        def mod(seg):
-            a, b, row = seg
-            return (self.norm(x[a:b]) * (1.0 + _mod_row(scale, row, scale.dtype)) + _mod_row(shift, row, shift.dtype)).to(torch.float32)
-
-        return self.video_out(mod(video_seg)), self.audio_out(mod(audio_seg))
+        return (self._head(self.video_out, x, video_seg, shift, scale),
+                self._head(self.audio_out, x, audio_seg, shift, scale))
 
 
 class PackedLayout:
@@ -699,6 +839,8 @@ class MiniMaxH3Model(nn.Module):
         sigma_shift_video=12.0,
         sigma_shift_audio=3.0,
         adaln_curve_grid=None,
+        adaln_rank: int = 0,
+        interval_time_embedding: bool = False,
         dtype=None,
     ) -> None:
         super().__init__()
@@ -713,6 +855,10 @@ class MiniMaxH3Model(nn.Module):
         self.sigma_shift_video = sigma_shift_video
         self.sigma_shift_audio = sigma_shift_audio
         self.use_adaln_curves = adaln_curve_grid is not None
+        self.adaln_rank = int(adaln_rank or 0)
+        self.interval_time_embedding = bool(interval_time_embedding)
+        if self.use_adaln_curves and (self.adaln_rank or self.interval_time_embedding):
+            raise ValueError("AdaLN curves and the low-rank / interval form are exclusive")
         curve = {"apply_silu": not self.use_adaln_curves, "adaln_dtype": torch.float32 if self.use_adaln_curves else dtype}
         video_patch_dim = latents_dim * self.patch_size[0] * self.patch_size[1] * self.patch_size[2]
 
@@ -723,6 +869,10 @@ class MiniMaxH3Model(nn.Module):
             self.register_buffer("adaln_t_table", torch.zeros(adaln_curve_grid, time_embed_dim, dtype=torch.float32))
         else:
             self.time_embedder = TimeEmbedder(timestep_input_dim, time_embed_hidden_size, time_embed_dim)
+            if self.interval_time_embedding:
+                # few-step students embed the step's endpoint too:
+                # emb(t) + emb_r(r - t), r = the sampler's next sigma
+                self.r_time_embedder = TimeEmbedder(timestep_input_dim, time_embed_hidden_size, time_embed_dim)
         self.rope = nn.Module()
         self.rope.register_buffer("inv_freq", torch.zeros(rope_inv_freq_len, dtype=torch.float32))
         self.token_refiner = TokenRefiner(
@@ -732,7 +882,8 @@ class MiniMaxH3Model(nn.Module):
         self.blocks = nn.ModuleList(
             [
                 DiTBlock(hidden_size, num_attention_heads, attention_head_dim, ffn_hidden_size,
-                         time_embed_dim, norm_eps, qk_norm_eps, dtype=dtype, fp16_exact=self.fp16_exact, **curve)
+                         time_embed_dim, norm_eps, qk_norm_eps, dtype=dtype, fp16_exact=self.fp16_exact,
+                         adaln_rank=self.adaln_rank, **curve)
                 for _ in range(num_layers)
             ]
         )
@@ -775,9 +926,10 @@ class MiniMaxH3Model(nn.Module):
 
     def _embed_and_pack(self, video_x, audio_x, context, layout, payload):
         device = video_x.device
-        # Star7 keeps the packed residual carrier fp32 under fp16 compute; the
-        # bf16 path carries it at the compute dtype like ComfyUI does.
-        dtype = torch.float32 if self.fp16_exact else (self.dtype or context.dtype)
+        # ComfyUI builds the packed carrier at ``context.dtype`` (fp16 at the
+        # DiT boundary); the Star7 patch only keeps an fp32 carrier *inside*
+        # block 0, whose forward upcasts its input.
+        dtype = self.dtype or context.dtype
         img_update = layout.img_update.to(device)
         audio_update = layout.audio_update.to(device)
         video_rows = patchify_video(video_x.to(torch.float32), self.patch_size)
@@ -800,12 +952,17 @@ class MiniMaxH3Model(nn.Module):
         audio_embed = self.audio_patch_proj(all_audio_rows).to(dtype)
         text_states = context[0] if context.dim() == 3 else context
         text_states = text_states.float()
+        if _probe.enabled():
+            _probe.mark("PRE in", _probe.fp("cond", context))
         if text_states.shape[-1] != self.hidden_size:
-            # Star7 casts condition_proj input to fp32: the raw tower states
-            # reach ~7.4e4, beyond fp16's 65504 range. The refiner then runs
-            # fp32 activations on fp16-stored weights, like ComfyUI's ops.
+            # ComfyUI's MiniMaxH3.extra_conds preprocesses the text embeds at the
+            # inference dtype and the Star7 patch then casts the condition_proj
+            # input to fp32: the raw tower states reach ~7.4e4, beyond fp16's
+            # 65504 range. The refiner runs fp32 activations on fp16 weights.
             text_states = self.token_refiner(self.condition_proj(text_states))
         text_states = text_states.to(dtype)
+        if _probe.enabled():
+            _probe.mark("PRE out", _probe.fp("ctx", text_states))
 
         h = torch.empty(layout.seq_len, self.hidden_size, dtype=dtype, device=device)
         voff = aoff = 0
@@ -838,13 +995,22 @@ class MiniMaxH3Model(nn.Module):
         runtime uses it to materialize weights just in time.
         """
         payload = dict(payload or {})
+        if _BLOCK_PROBE:
+            _BLOCK_FWD[0] += 1
+        compute_dtype = self.dtype or context.dtype
+        if self.fp16_exact:
+            # ComfyUI's model_base casts the latents and the conditioning to the
+            # compute dtype before the DiT; that fp16 round-trip is part of the
+            # reference numerics (the packed carrier, the rope table and the
+            # returned velocities all live at fp16 there).
+            video_x = video_x.to(torch.float16)
+            audio_x = audio_x.to(torch.float16)
+            context = context.to(torch.float16)
         orig_t, orig_h, orig_w = video_x.shape[2], video_x.shape[3], video_x.shape[4]
         video_x = pad_to_patch_size(video_x, self.patch_size)
         if video_x.shape[0] != 1:
             raise ValueError("MiniMax H3 supports batch size 1")
         device = video_x.device
-        compute_dtype = self.dtype or context.dtype
-        carrier_dtype = torch.float32 if self.fp16_exact else compute_dtype
 
         latent_t, lat_h, lat_w = video_x.shape[2], video_x.shape[3], video_x.shape[4]
         audio_t = audio_x.shape[-1]
@@ -854,12 +1020,36 @@ class MiniMaxH3Model(nn.Module):
             layout = PackedLayout(text_len, latent_t, lat_h, lat_w, audio_t,
                                  keyframes=payload.get("keyframes"), refs=payload.get("refs"))
             payload["layout"] = layout
+        if _probe.enabled():
+            _probe.mark("IN", "%s | %s | %s | pay=sig%s refs=%s keyframes=%s | dm=%s adm=%s"
+                        % (_probe.fp("x", (video_x, audio_x)), _probe.fp("t", sigma),
+                           _probe.fp("ctx", context), layout.signature,
+                           len(payload.get("refs") or ()), len(payload.get("keyframes") or ()),
+                           _probe.fp("dm", denoise_mask), _probe.fp("adm", audio_denoise_mask)))
 
         shift_v = float(payload.get("sigma_shift_video", self.sigma_shift_video))
         shift_a = float(payload.get("sigma_shift_audio", self.sigma_shift_audio))
         sigma_v = torch.as_tensor(sigma, dtype=torch.float32).flatten()[0].clamp(min=1e-6)
         t_v = float(1.0 - sigma_v)
         t_a = float(1.0 - time_shift_sigma(sigma_v, shift_v, shift_a))
+        # Few-step students predict the mean velocity over [t, r], r = the
+        # sampler's next sigma: their time embedding carries emb_r(r - t).
+        # Rows that are not the running streams (pinned cond rows, mask levels)
+        # have no endpoint, i.e. r = t and emb_r(0), exactly like the node.
+        interval_r = None
+        if self.interval_time_embedding:
+            next_sigma = payload.get("next_sigma")
+            if next_sigma is None:
+                interval_r = (t_v, t_a)
+            else:
+                sigma_next = torch.as_tensor(float(next_sigma), dtype=torch.float32)
+                r_v = float(1.0 - sigma_next)
+                r_a = float(1.0 - time_shift_sigma(sigma_next, shift_v, shift_a))
+                interval_r = (r_v, r_a)
+                if t_a == t_v and r_a != r_v:
+                    # at sigma = 1 both streams sit at t = 0 with different
+                    # endpoints; nudge audio so it gets its own embedding row
+                    t_a = float(1.0 - (time_shift_sigma(sigma_v, shift_v, shift_a) - 1e-6))
 
         vis_aug = float(payload.get("visual_cond_noise_aug", VISUAL_COND_TIMESTEP))
         aud_aug = float(payload.get("audio_cond_noise_aug", AUDIO_COND_TIMESTEP))
@@ -921,6 +1111,10 @@ class MiniMaxH3Model(nn.Module):
                 mod_segments.append((a, b, row_base + seg_tag[kind]))
 
         h = self._embed_and_pack(video_x, audio_x, context, layout, payload)
+        if _probe.enabled():
+            _probe.mark("RB in", "%s | t_emb=%s | mod_seg0=%s segs=%d"
+                        % (_probe.fp("h", h), unique_t,
+                           mod_segments[0] if mod_segments else None, len(mod_segments)))
 
         t_vals = torch.tensor(unique_t, dtype=torch.float32, device=device)
         if self.use_adaln_curves:
@@ -929,11 +1123,26 @@ class MiniMaxH3Model(nn.Module):
             i0 = pos.floor().long().clamp(max=table.shape[0] - 2)
             t_emb = torch.lerp(table[i0], table[i0 + 1], (pos - i0).unsqueeze(1))
         else:
-            # ComfyUI casts the time embed to ``context.dtype``; under Star7 that
-            # is the fp32 carrier, so adaln projects in fp32 as well.
-            t_emb = self.time_embedder(t_vals).to(carrier_dtype)
+            # ComfyUI casts the time embed to ``context.dtype``.
+            t_emb = self.time_embedder(t_vals)
+            if interval_r is not None:
+                r_v, r_a = interval_r
+                endpoints = {t_v: r_v, t_a: r_a}
+                r_vals = torch.tensor([endpoints.get(value, value) for value in unique_t],
+                                      dtype=torch.float32, device=device)
+                t_emb = t_emb + self.r_time_embedder(r_vals - t_vals)
+            t_emb = t_emb.to(compute_dtype)
 
-        rope_freqs = rope_rotation_table(self.rope_freqs(layout.position_ids, device), carrier_dtype)
+        if _BLOCK_PROBE:
+            import struct as _struct
+            _sb = _struct.unpack("<I", _struct.pack("<f", float(sigma_v)))[0]
+            _te = t_emb.detach().float()
+            _s = float(torch.sum(_te, dtype=torch.float64))
+            print(f"[temb] fwd={_BLOCK_FWD[0]} sigma={float(sigma_v)!r} sbits=0x{_sb:08x} "
+                  f"unique_t={unique_t!r} shape={tuple(t_emb.shape)} sum={_s:.6f} "
+                  f"absmax={float(_te.abs().max()):.6f} mean={float(_te.mean()):.6f} "
+                  f"std={float(_te.std()):.6f} mod_segs={mod_segments!r}", flush=True)
+        rope_freqs = rope_rotation_table(self.rope_freqs(layout.position_ids, device), compute_dtype)
         aa, ab, _ = next(s for s in layout.segments if s[2] == "audio")
         _set_sol_sink((aa, ab - aa))
         try:
@@ -941,8 +1150,13 @@ class MiniMaxH3Model(nn.Module):
                 if block_hook is not None:
                     block_hook(i, block)
                 h = block(h, t_emb, mod_segments, rope_freqs)
+                if _BLOCK_PROBE:
+                    _s = float(torch.sum(h.detach().float(), dtype=torch.float64))
+                    print(f"[blk] fwd={_BLOCK_FWD[0]} i={i} dtype={h.dtype} sum={_s:.6f}", flush=True)
         finally:
             _set_sol_sink(None)
+        if _probe.enabled():
+            _probe.mark("RB out", _probe.fp("h'", h))
 
         va, vb, _ = next(s for s in layout.segments if s[2] == "video")
         if video_rows_t is not None:
@@ -960,6 +1174,8 @@ class MiniMaxH3Model(nn.Module):
         audio_out = unpack_audio(a)
         video_out = -video_out.to(video_x.dtype)
         audio_out = -audio_out.to(audio_x.dtype)
+        if _probe.enabled():
+            _probe.mark("OUT", _probe.fp("y", (video_out, audio_out)))
         # Pinned rows predict at mask*sigma, so their velocity is zeroed here --
         # before the sampler's audio_scale conversion, exactly like ComfyUI's
         # MiniMaxH3.forward (model.py:638-641).
@@ -970,4 +1186,6 @@ class MiniMaxH3Model(nn.Module):
             if mask.ndim == 3:
                 mask = mask.reshape(1, 1, 1, -1)
             audio_out = audio_out * mask.to(audio_out.dtype)
+        if _probe.enabled():
+            _probe.mark("OUT", _probe.fp("y", (video_out, audio_out)))
         return video_out, audio_out

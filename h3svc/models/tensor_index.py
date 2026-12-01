@@ -75,15 +75,6 @@ def _cache_key(path: Path) -> str:
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()
 
 
-def _read_quant(fh, key: str) -> dict[str, Any] | None:
-    try:
-        raw = bytes(fh.get_tensor(key).tobytes()).rstrip(b"\x00")
-        spec = json.loads(raw.decode("utf-8"))
-    except Exception:
-        return None
-    return spec if isinstance(spec, dict) else None
-
-
 def read_index(path: Path, cache_dir: Path | None = None) -> CheckpointIndex:
     """Parse the safetensors header, optionally caching the result on disk."""
     cache_path = None
@@ -95,25 +86,16 @@ def read_index(path: Path, cache_dir: Path | None = None) -> CheckpointIndex:
             except Exception:
                 pass
 
-    from safetensors import safe_open
+    from .checkpoint import CheckpointReader
 
     tensors: dict[str, TensorInfo] = {}
     quant_specs: dict[str, dict[str, Any]] = {}
-    with safe_open(str(path), framework="numpy", device="cpu") as fh:
-        keys = list(fh.keys())
-        shapes: dict[str, tuple[int, ...]] = {}
-        dtypes: dict[str, str] = {}
-        for key in keys:
-            try:
-                slice_ = fh.get_slice(key)
-                shapes[key] = tuple(slice_.get_shape())
-                dtypes[key] = str(slice_.get_dtype())
-            except Exception:
-                shapes[key] = ()
-                dtypes[key] = "?"
+    with CheckpointReader(path) as reader:
+        keys = reader.keys()
+        dtypes = {key: reader.dtype_name(key) for key in keys}
         for key in keys:
             if key.endswith(QUANT_SUFFIX):
-                spec = _read_quant(fh, key)
+                spec = reader.json(key)
                 if spec is not None:
                     base = key[: -len(QUANT_SUFFIX)]
                     # comfy_quant sits next to the module's weight, i.e. "<module>.comfy_quant"
@@ -123,8 +105,8 @@ def read_index(path: Path, cache_dir: Path | None = None) -> CheckpointIndex:
         for key in keys:
             if key.endswith(QUANT_SUFFIX):
                 continue
-            tensors[key] = TensorInfo(key, shapes[key], dtypes[key], quant_specs.get(key))
-        metadata = dict(fh.metadata() or {})
+            tensors[key] = TensorInfo(key, reader.shape(key), dtypes[key], quant_specs.get(key))
+        metadata = dict(reader.metadata)
 
     index = CheckpointIndex(path=path, metadata=metadata, tensors=tensors, bytes=path.stat().st_size)
     if cache_path is not None:

@@ -93,7 +93,7 @@ def load_te_weights(
     layers are loaded; everything outside ``model.layers.*`` (the embedding) is
     always loaded. Vision tensors are skipped: only the text tower is built.
     """
-    from safetensors import safe_open
+    from .checkpoint import CheckpointReader
 
     path = Path(path)
     index = index or read_index(path, cache_dir=Path(cache_dir) if cache_dir else None)
@@ -108,7 +108,7 @@ def load_te_weights(
         "loaded": [],
     }
     total = len(keys)
-    with safe_open(str(path), framework="pt", device="cpu") as fh:
+    with CheckpointReader(path) as reader:
         for done, key in enumerate(keys, 1):
             rel = key[len(prefix_dot):]
             if rel.startswith("visual."):
@@ -139,15 +139,15 @@ def load_te_weights(
                 if not quant:
                     raise ValueError(f"{key}: int8 weight has no comfy_quant spec")
                 scale_key = f"{prefix_dot}{rel[: -len('weight')]}weight_scale"
-                weight = materialize(fh.get_tensor(key), device)
-                scale = materialize(fh.get_tensor(scale_key), device)
+                weight = materialize(reader.tensor(key), device)
+                scale = materialize(reader.tensor(scale_key), device)
                 module.load_int8(weight, scale, quant)
                 stats["int8_modules"] += 1
                 stats["tensors"] += 2
                 stats["bytes"] += weight.numel() + scale.numel() * scale.element_size()
             elif param in ("weight", "bias"):
                 owner = get_module(root, base) if base else root
-                value = materialize(fh.get_tensor(key), device, _param_dtype(target, dtype))
+                value = materialize(reader.tensor(key), device, _param_dtype(target, dtype))
                 assign_param(owner, param, value)
                 stats["dense_params"] += 1
                 stats["tensors"] += 1
@@ -196,7 +196,7 @@ def load_vision_weights(
     int8 ConvRot; a vision tensor that comes with a ``weight_scale`` would mean
     an unexpected re-export, so fail loudly instead of guessing.
     """
-    from safetensors import safe_open
+    from .checkpoint import CheckpointReader
 
     path = Path(path)
     index = index or read_index(path, cache_dir=Path(cache_dir) if cache_dir else None)
@@ -204,7 +204,7 @@ def load_vision_weights(
     keys = [k for k in index.tensors if k.startswith(prefix_dot)]
     stats: dict[str, Any] = {"tensors": 0, "params": 0, "bytes": 0}
     total = len(keys)
-    with safe_open(str(path), framework="pt", device="cpu") as fh:
+    with CheckpointReader(path) as reader:
         for done, key in enumerate(keys, 1):
             rel = key[len(prefix_dot):]
             base, _, param = rel.rpartition(".")
@@ -212,7 +212,7 @@ def load_vision_weights(
                 raise ValueError(f"{key}: the vision tower is expected to be dense BF16")
             if param not in ("weight", "bias"):
                 raise KeyError(f"{key}: unsupported parameter name {param!r}")
-            value = materialize(fh.get_tensor(key), device, dtype)
+            value = materialize(reader.tensor(key), device, dtype)
             assign_param(get_module(root, base), param, value)
             stats["params"] += 1
             stats["tensors"] += 1

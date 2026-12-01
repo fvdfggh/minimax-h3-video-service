@@ -15,9 +15,10 @@ rem    - 解释器 %COMFYUI_DIR%\python_embeded\python.exe
 rem    - 传给服务的 --comfyui-dir（模型 / 分词器都从它推）
 rem
 rem  常用：
-rem    run_video_service.bat                      默认 127.0.0.1:8190, cuda:0
+rem    run_video_service.bat                      默认 127.0.0.1:8190，本机每张 CUDA 卡各一个副本
 rem    run_video_service.bat --port 8199          换端口
 rem    run_video_service.bat --device cpu         无卡自检（probe）用
+rem    run_video_service.bat --devices cuda:0,cuda:1  只用这两张（默认=全部可见卡）
 rem    run_video_service.bat --data-dir D:\h3svc  换数据目录
 rem    run_video_service.bat --dtype float16      bf16 不支持的卡
 rem

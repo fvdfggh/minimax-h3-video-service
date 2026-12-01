@@ -17,6 +17,7 @@ Without CUDA the streamer only reads blocks into host memory.
 from __future__ import annotations
 
 import logging
+import threading
 from typing import Any, Callable, Sequence
 
 import torch
@@ -93,10 +94,14 @@ class BlockStreamer:
         stats: dict[str, Any] | None = None,
         copy_streams: int = 2,
         min_chunk_bytes: int = 64 << 20,
+        finish: Callable[[int, torch.nn.Module], None] | None = None,
     ) -> None:
         self.device = torch.device(device)
         self.modules = modules
         self.load = load
+        #: runs after the block is flat-pinned and before it is published; the
+        #: DiT merges its LoRA here so the result is written into pinned memory
+        self.finish = finish
         self.prefetch_blocks = prefetch
         self.pin_host = bool(pin_host) and self.device.type == "cuda"
         self.copy_streams = max(1, int(copy_streams))
@@ -118,8 +123,34 @@ class BlockStreamer:
         self._layout: dict[int, list[tuple[torch.Tensor, int, int, tuple, torch.dtype]]] = {}
         self._pending: dict[int, list[torch.cuda.Event]] = {}
         self._resident: set[int] = set()
+        # GPU buffers.  Window blocks own theirs for as long as they stay
+        # resident; streamed blocks rotate through a fixed pool of two slabs
+        # that is never freed mid-forward.  A fresh ``torch.empty`` per staged
+        # block used to leak: the buffer is written on the copy streams and
+        # ``record_stream`` keeps a freed one unavailable until those streams
+        # reach the free point, so the leftovers piled up (measured 2.56 GiB of
+        # 371 MiB pieces on one forward) until a 464 MiB transient found no hole
+        # and the forward died.  Reusing two slabs keeps the allocator's picture
+        # flat; the copy still waits on the hook fence, so a slab's previous
+        # block has finished before the slab is overwritten.
+        self._ring: list[torch.Tensor] = []
+        self._slots: dict[int, torch.Tensor] = {}
+        # blocks kept on the card across forwards (the director's ``resident``):
+        # the first N blocks are already in place when step 2 starts, so each
+        # forward only streams 50-N of them. Numerically inert: same weights,
+        # same GEMM order, only placement changes.
+        self._window: set[int] = set()
         self._fence: torch.cuda.Event | None = None
         self._copies: list[tuple[tuple[torch.cuda.Event, torch.cuda.Event], int]] = []
+        # one read of the checkpoint per block, however many threads ask for it:
+        # the encode thread and the background preloader both walk the layers
+        self._read_lock = threading.Lock()
+        self._reading: dict[int, threading.Event] = {}
+        #: replica mode -- this streamer owns no host copy and adopts the donor's
+        #: blocks as they land, so a second card starts encoding immediately
+        self._donor: "BlockStreamer | None" = None
+        self._preload_stop = threading.Event()
+        self._dropped = False
 
     @property
     def stream_enabled(self) -> bool:
@@ -131,6 +162,61 @@ class BlockStreamer:
     def host_count(self) -> int:
         return len(self._host)
 
+    @property
+    def preload_stopped(self) -> bool:
+        return self._preload_stop.is_set()
+
+    @property
+    def dropped(self) -> bool:
+        """True once :meth:`drop_host` handed the weights back; loads are inert."""
+        return self._dropped
+
+    def block_bytes(self) -> int:
+        """Size of the largest host block, i.e. what one resident block costs."""
+        return max((flat.numel() for flat in self._flat.values()), default=0)
+
+    @property
+    def window(self) -> int:
+        return len(self._window)
+
+    @property
+    def stream_resident_bytes(self) -> int:
+        """Bytes the streamed-block slabs occupy right now (0 before the first forward)."""
+        return sum(slot.numel() for slot in self._ring)
+
+    def set_resident_window(self, keys: Sequence[int] | int) -> None:
+        """Pin ``keys`` (or the first ``keys`` blocks) on the card across forwards."""
+        if isinstance(keys, int):
+            keys = range(max(0, min(keys, len(self.modules))))
+        window = {int(key) for key in keys if 0 <= int(key) < len(self.modules)}
+        self._window = window
+        if self._window:
+            log.info("block streamer: resident window of %d block(s) kept on %s",
+                     len(self._window), self.device)
+
+    def place_window(self) -> None:
+        """Upload the resident window before the forward touches activations.
+
+        The window blocks are the long-lived weights. Staging them first puts
+        them in one range and leaves the rest of the card for the per-block
+        activation churn; staged lazily (each block just before its GEMM), a
+        371 MiB weight slab and a 1.8 GiB int8 GEMM transient interleave, and
+        the 464 MiB out_proj scratch ends up with no contiguous hole to sit in
+        even though gigabytes are free -- measured: window 18 was the largest
+        that survived, window 20 died with 2.5 GiB free and none of it >= 464
+        MiB. Placing the window first makes the solve's number the honest
+        ceiling instead of an optimistic one. Residency is unchanged: a block
+        already on the card is skipped, so this costs only a window that just
+        grew (once per layout, ~3 s).
+        """
+        keys = sorted(self._window)
+        for key in [k for k in self._resident if k not in self._window]:
+            self.evict(key)
+        for key in keys:
+            self.stage_in(key)
+        for key in keys:
+            self.await_ready(key)
+
     def adopt_host(self, donor: "BlockStreamer") -> int:
         """Point this streamer at ``donor``'s pinned host tensors (replica mode).
 
@@ -139,26 +225,38 @@ class BlockStreamer:
         being read and pinned a second time. Loading an int8 block *changes its
         structure* (``load_int8`` adds ``weight_scale`` and tags the module), so
         the clone is filled module by module rather than by flat tensor order.
+
+        Every block the donor has not read yet stays delegated: this streamer
+        adopts it on demand instead of reading the checkpoint again, so the
+        replica can start on block 0 while the donor is still reading the rest.
         """
+        self._donor = donor
         adopted = 0
-        for key, entries in donor._host.items():
-            host_of = {id(param): host for param, host in entries}
-            self._adopt_module(donor.modules[key], self.modules[key], host_of, f"block {key}")
-            views = list(self._collect(key))
-            flat = donor._flat[key]
-            base = flat.untyped_storage().data_ptr()
-            layout = []
-            for param, view in views:
-                if view.untyped_storage().data_ptr() != base:
-                    raise RuntimeError(f"block {key}: adopted tensor is not in the shared buffer")
-                nbytes = view.numel() * view.element_size()
-                layout.append((param, view.storage_offset() * view.element_size(),
-                               nbytes, tuple(view.shape), view.dtype))
-            self._host[key] = views
-            self._flat[key] = flat
-            self._layout[key] = layout
-            adopted += 1
+        for key in list(donor._host):
+            if self._adopt_key(donor, key):
+                adopted += 1
         return adopted
+
+    def _adopt_key(self, donor: "BlockStreamer", key: int) -> bool:
+        entries = donor._host.get(key)
+        if entries is None or key in self._host:
+            return False
+        host_of = {id(param): host for param, host in entries}
+        self._adopt_module(donor.modules[key], self.modules[key], host_of, f"block {key}")
+        views = list(self._collect(key))
+        flat = donor._flat[key]
+        base = flat.untyped_storage().data_ptr()
+        layout = []
+        for param, view in views:
+            if view.untyped_storage().data_ptr() != base:
+                raise RuntimeError(f"block {key}: adopted tensor is not in the shared buffer")
+            nbytes = view.numel() * view.element_size()
+            layout.append((param, view.storage_offset() * view.element_size(),
+                           nbytes, tuple(view.shape), view.dtype))
+        self._host[key] = views
+        self._flat[key] = flat
+        self._layout[key] = layout
+        return True
 
     def _adopt_module(self, donor: nn.Module, own: nn.Module, host_of: dict[int, torch.Tensor],
                       label: str) -> None:
@@ -203,6 +301,49 @@ class BlockStreamer:
                 yield tensor, tensor.data
 
     def ensure_host(self, key: int) -> None:
+        """Make block ``key`` host-resident, reading the checkpoint at most once.
+
+        Three threads may want the same block at once (the donor's preloader,
+        the donor's encode, and any replica trailing behind), so a miss is
+        claimed by one thread and the others wait on its event. A replica
+        (``_donor`` set) never reads at all: it waits for the donor's copy and
+        adopts it.
+        """
+        if key in self._host:
+            return
+        if self._dropped:
+            # teardown won: the modules are detached, so do not read or adopt
+            return
+        donor = self._donor
+        if donor is not None:
+            donor.ensure_host(key)
+            with self._read_lock:
+                if self._adopt_key(donor, key):
+                    return
+            # the donor let go of its copy (its phase finished) while this
+            # replica was still encoding: finish the read here instead of
+            # handing a meta layer to the forward
+            if self._dropped:
+                return
+            if key in self._host:
+                return
+        with self._read_lock:
+            event = self._reading.get(key)
+            owner = event is None
+            if owner:
+                event = threading.Event()
+                self._reading[key] = event
+        if not owner:
+            event.wait()
+            return
+        try:
+            self._read_host(key)
+        finally:
+            with self._read_lock:
+                self._reading.pop(key, None)
+            event.set()
+
+    def _read_host(self, key: int) -> None:
         """Read ``key`` into host memory once, packed into a single pinned buffer.
 
         One buffer per block turns the upload into a handful of large
@@ -245,15 +386,44 @@ class BlockStreamer:
             tensor.data = view
             entries.append((tensor, view))
             layout.append((tensor, offset, nbytes, tuple(tensor.shape), tensor.dtype))
-        self._host[key] = entries
-        self._flat[key] = flat
-        self._layout[key] = layout
+        # finish (LoRA merge) runs outside the lock: three lanes merge three
+        # different blocks at once, and the block is not visible yet
+        if self.finish is not None:
+            self.finish(key, module)
+        with self._read_lock:
+            if self._dropped:
+                # teardown ran while this block was being read; its parameters
+                # are already detached, so hand the buffer straight back
+                return
+            # publish the buffer and layout first: a replica adopts on seeing
+            # ``_host[key]`` and then reads these two, so the entry that makes
+            # the block visible must be the last write
+            self._flat[key] = flat
+            self._layout[key] = layout
+            self._host[key] = entries
 
     def _streams(self, total: int) -> list[torch.cuda.Stream]:
         if self._copy_streams is None:
             self._copy_streams = [torch.cuda.Stream(device=self.device) for _ in range(self.copy_streams)]
         wanted = max(1, min(self.copy_streams, total // self.min_chunk_bytes))
         return self._copy_streams[:wanted]
+
+    def _slot_for(self, key: int, nbytes: int) -> torch.Tensor:
+        """The GPU buffer for block ``key``: a window block owns one, streams rotate."""
+        if key in self._window:
+            slot = self._slots.get(key)
+            if slot is None or slot.numel() < nbytes:
+                slot = torch.empty(nbytes, dtype=torch.uint8, device=self.device)
+                self._slots[key] = slot
+            return slot
+        if not self._ring:
+            size = max(nbytes, self.block_bytes())
+            self._ring = [torch.empty(size, dtype=torch.uint8, device=self.device)
+                          for _ in range(_STREAM_SLOTS)]
+        slot = self._ring[key % _STREAM_SLOTS]
+        if slot.numel() < nbytes:
+            raise RuntimeError(f"block {key} needs {nbytes} B, stream slab is {slot.numel()} B")
+        return slot
 
     def stage_in(self, key: int) -> None:
         """Start moving ``key`` onto the device (async on CUDA)."""
@@ -270,7 +440,7 @@ class BlockStreamer:
         streams = self._streams(total)
         compute = torch.cuda.current_stream(self.device)
         # allocate on the compute stream so the later free is ordering-safe
-        gpu = torch.empty(total, dtype=torch.uint8, device=self.device)
+        gpu = self._slot_for(key, total)
         ends: list[torch.cuda.Event] = []
         chunk = (total + len(streams) - 1) // len(streams)
         for index, stream in enumerate(streams):
@@ -339,6 +509,7 @@ class BlockStreamer:
             if param.data is not host:
                 param.data = host
         self._resident.discard(key)
+        self._slots.pop(key, None)
 
     def evict_all(self) -> None:
         for key in list(self._resident) + list(self._pending):
@@ -366,11 +537,48 @@ class BlockStreamer:
         if self.prefetch_blocks and key + 1 < len(self.modules):
             self.stage_in(key + 1)
         keep = {key, key + 1} if self.prefetch_blocks else {key}
-        self._evict_except(keep)
+        self._evict_except(keep | self._window)
 
     def release(self) -> None:
-        self.evict_all()
+        """End of a forward: everything but the resident window goes back to host."""
+        keep = set(self._window)
+        for key in [k for k in set(self._resident) | set(self._pending) if k not in keep]:
+            self.evict(key)
         self._report_bandwidth()
+
+    def release_all(self) -> None:
+        """Hand the whole card back, window included (idle, decode, teardown)."""
+        self.evict_all()
+        self._slots.clear()
+        self._ring.clear()
+        self._report_bandwidth()
+
+    def drop_host(self) -> None:
+        """Release the pinned host buffers for good; the modules die with them.
+
+        ``release()`` only points the weights back at host memory, so every
+        parameter still holds the pinned flat buffer and any surviving
+        reference to the module (a ``with ... as encoder`` binding, a traceback
+        frame) keeps the whole checkpoint resident. This detaches every
+        parameter/buffer and clears the buffers, so the caller can hand the
+        memory back to the OS regardless of who still holds the module object.
+        The streamer cannot load anything after this.
+        """
+        self._preload_stop.set()
+        self.evict_all()
+        with self._read_lock:
+            self._dropped = True
+        for entries in self._host.values():
+            for param, _view in entries:
+                param.data = torch.empty(0, dtype=param.dtype, device=param.device)
+        self._host.clear()
+        self._layout.clear()
+        self._flat.clear()
+        self._pending.clear()
+        self._resident.clear()
+        self._copies.clear()
+        self._slots.clear()
+        self._ring.clear()
 
     def _report_bandwidth(self) -> None:
         """Fold the finished H2D copies into one measured PCIe figure."""
@@ -400,6 +608,11 @@ class BlockStreamer:
 
 
 _FLAT_ALIGN = 512
+#: GPU slabs the streamed (non-window) blocks rotate through.  Two is exactly
+#: what a forward holds at once -- the computing block and its prefetch -- and
+#: they are never freed mid-forward, so eviction leaves no stream-pending
+#: fragments behind for the allocator to strand.
+_STREAM_SLOTS = 2
 
 
 def _align(value: int, alignment: int) -> int:

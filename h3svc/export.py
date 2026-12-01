@@ -10,11 +10,12 @@ Two modes (``director/cache_export.py::run_segment_export``):
 * ``continuous`` groups checked segments that sit next to each other on the
   timeline into runs (``continuous_export_runs``).  The join always reads the
   local segment mp4s: with continuity enabled ``media.concat_video`` decodes
-  each clip, grades the two windows touching every join and encodes once (the
-  series deliverable's path); with continuity disabled no frame needs grading,
-  so ``media.concat_stream_copy`` muxes the clips' video packets verbatim and
-  only rebuilds the audio track.  A checked segment with no checked neighbour
-  is exported on its own, so a sparse selection yields a mix.
+  each clip and grades the two windows touching every join — and only encodes
+  when a grade actually moves pixels, otherwise it splices the clips' packets
+  the way the series deliverable now does; with continuity disabled no frame
+  needs grading at all, so ``media.concat_stream_copy`` muxes the packets
+  verbatim and only rebuilds the audio track.  A checked segment with no
+  checked neighbour is exported on its own, so a sparse selection yields a mix.
 
 ``source`` selects the pass whose clips are exported.  h3svc keeps one clip per
 segment — the final decode, which is the second-pass render when the series ran

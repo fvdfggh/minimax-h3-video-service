@@ -44,11 +44,15 @@ def _r(pattern: str, module: str | None = None, op: str = "auto") -> Rule:
 
 DIT_RULES: tuple[Rule, ...] = (
     _r(r"^adaln_t_table$", "time_curve.table", OP_BUFFER),
+    _r(r"^time_embedder\.proj_(?P<io>in|out)\.(?P<param>weight|bias)$", "time_embedder.proj_{io}", OP_LINEAR),
+    _r(r"^r_time_embedder\.proj_(?P<io>in|out)\.(?P<param>weight|bias)$", "r_time_embedder.proj_{io}", OP_LINEAR),
     _r(r"^rope\.inv_freq$", "rope.inv_freq", OP_BUFFER),
     _r(r"^video_patch_proj\.(?P<param>weight|bias)$", "embed.video_patch_proj", OP_LINEAR),
     _r(r"^audio_patch_proj\.(?P<param>weight|bias)$", "embed.audio_patch_proj", OP_LINEAR),
     _r(r"^condition_proj\.(?P<param>weight|bias)$", "embed.condition_proj", OP_LINEAR),
     _r(r"^blocks\.(?P<i>\d+)\.adaln_proj\.linear\.(?P<param>weight|bias)$", "blocks.{i}.adaln_proj.linear", OP_LINEAR),
+    _r(r"^blocks\.(?P<i>\d+)\.adaln_proj\.linear_1\.(?P<param>weight|bias)$", "blocks.{i}.adaln_proj.linear_1", OP_LINEAR),
+    _r(r"^blocks\.(?P<i>\d+)\.adaln_proj\.linear_2\.(?P<param>weight|bias)$", "blocks.{i}.adaln_proj.linear_2", OP_LINEAR),
     _r(r"^blocks\.(?P<i>\d+)\.attn\.(?P<proj>qkv_proj|out_proj)\.(?P<param>weight|weight_scale)$", "blocks.{i}.attn.{proj}", OP_INT8),
     _r(r"^blocks\.(?P<i>\d+)\.attn\.(?P<norm>q_norm|k_norm)\.weight$", "blocks.{i}.attn.{norm}", OP_NORM),
     _r(r"^blocks\.(?P<i>\d+)\.mlp\.(?P<fc>fc1|fc2)\.(?P<param>weight|weight_scale)$", "blocks.{i}.mlp.{fc}", OP_INT8),
@@ -92,11 +96,13 @@ RULES: dict[str, tuple[Rule, ...]] = {
 
 TARGETS: dict[str, dict[str, Any]] = {
     "dit": {
-        "class": "H3DiT (self-implemented, curve-form adaLN)",
+        "class": "H3DiT (self-implemented; curve, dense or low-rank adaLN)",
         "load": "int8 ConvRot weights dequantized with comfy_kitchen eager kernel; dense fp tensors cast to runtime dtype",
         "notes": [
             "token_refiner blocks are dense fp, not int8",
-            "final_layer.adaln_proj is a single linear from the 8-dim curve value",
+            "curve exports read the final adaln from the 8-dim curve value; "
+            "time-embedder exports feed it the full time embedding",
+            "H3-Tiny few-step exports add r_time_embedder: emb(t) + emb_r(r - t)",
         ],
     },
     "text_encoder": {
@@ -110,13 +116,13 @@ TARGETS: dict[str, dict[str, Any]] = {
     },
     "video_vae": {
         "class": "VideoVAE (CNN encoder + ViT-style decoder, self-implemented)",
-        "load": "keep on-disk names; int8 convrot tensors dequantized on load",
+        "load": "keep on-disk names; int8 convrot tensors stay int8 and run the kitchen W8A8 kernels",
         "notes": ["24 latent channels; decoder is 36 blocks over a 2048-wide latent"],
     },
     "sol_vae": {
-        "class": "SolVAE (same decoder family, self-implemented)",
-        "load": "keep on-disk names; int8 convrot tensors dequantized on load",
-        "notes": ["24 decoder blocks"],
+        "class": "VideoVAE(noncausal=True) — NonCausalViT3DDecoder, self-implemented",
+        "load": "keep on-disk names; int8 convrot tensors stay int8 and run the kitchen W8A8 kernels",
+        "notes": ["24 decoder blocks, whole clip in one pass (16x16 local windows + 5 global rows per 5-latent block)"],
     },
     "audio_vae": {
         "class": "AudioVAE (BigVGAN decoder, self-implemented)",
@@ -186,32 +192,91 @@ def _shape(modules: dict[str, dict], module: str, param: str = "weight") -> tupl
 
 
 def _validate_dit(modules: dict[str, dict], issues: list[str]) -> dict[str, Any]:
-    blocks = sorted({int(m.split(".")[1]) for m in modules if m.startswith("blocks.")})
-    _issue(issues, blocks == list(range(len(blocks))), f"diT block indices are not contiguous: {blocks[:3]}..{blocks[-3:] if blocks else []}")
-    _issue(issues, len(blocks) == 50, f"expected 50 DiT blocks, found {len(blocks)}")
+    """Validate either time form of the DiT and derive its constructor facts.
 
+    Two checkpoints exist in the wild: the 50-block exports store AdaLN in
+    ComfyUI's curve form (``adaln_t_table`` + a shared 8-wide projection), while
+    the H3-Tiny pruned/few-step exports keep a full time embedder and factor the
+    block modulation through a rank bottleneck. Depth and FFN width are read
+    from the tensors, so both load through the same constructor.
+    """
+    blocks = sorted({int(m.split(".")[1]) for m in modules if m.startswith("blocks.")})
+    _issue(issues, bool(blocks), "checkpoint has no DiT blocks")
+    _issue(issues, blocks == list(range(len(blocks))), f"diT block indices are not contiguous: {blocks[:3]}..{blocks[-3:] if blocks else []}")
+
+    table = _shape(modules, "time_curve.table", "value")
+    te_in = _shape(modules, "time_embedder.proj_in")
+    te_out = _shape(modules, "time_embedder.proj_out")
+    rte_in = _shape(modules, "r_time_embedder.proj_in")
+    rte_out = _shape(modules, "r_time_embedder.proj_out")
+    curve = table is not None
+    _issue(issues, not (curve and (te_in or te_out)),
+           "checkpoint has both adaln_t_table and a time embedder")
+    _issue(issues, curve or bool(te_in and te_out),
+           "checkpoint has neither adaln_t_table nor time_embedder")
+    if curve:
+        _issue(issues, table[-1] == 8, f"time curve table is not 8-wide: {table}")
+        t_dim = 8
+    elif te_in and te_out:
+        _issue(issues, te_in[1] > 0 and te_out[0] > 0, f"time embedder shape odd: {te_in} -> {te_out}")
+        _issue(issues, te_out[1] == te_in[0], f"time embedder in/out width disagree: {te_in} -> {te_out}")
+        t_dim = te_out[0]
+    else:
+        t_dim = None
+    _issue(issues, not (rte_in or rte_out) or bool(rte_in and rte_out),
+           "interval time embedder is incomplete")
+    if rte_in and rte_out:
+        _issue(issues, rte_in == te_in and rte_out == te_out,
+               f"interval time embedder {rte_in}->{rte_out} does not mirror {te_in}->{te_out}")
+
+    hidden = inner = mod_out = None
+    adaln_form = None
+    rank_sizes: set[int] = set()
     for index in blocks:
         prefix = f"blocks.{index}"
         qkv = _shape(modules, f"{prefix}.attn.qkv_proj")
         out = _shape(modules, f"{prefix}.attn.out_proj")
         fc1 = _shape(modules, f"{prefix}.mlp.fc1")
         fc2 = _shape(modules, f"{prefix}.mlp.fc2")
-        adaln = _shape(modules, f"{prefix}.adaln_proj.linear")
-        if not (qkv and out and fc1 and fc2 and adaln):
+        dense = _shape(modules, f"{prefix}.adaln_proj.linear")
+        first = _shape(modules, f"{prefix}.adaln_proj.linear_1")
+        second = _shape(modules, f"{prefix}.adaln_proj.linear_2")
+        if not (qkv and out and fc1 and fc2 and (dense or (first and second))):
             issues.append(f"{prefix}: incomplete tensor set")
             continue
-        if index == blocks[0]:
-            hidden = qkv[1]
-            inner = out[1]
+        if hidden is None:
+            hidden, inner = qkv[1], out[1]
             _issue(issues, qkv[0] == inner * 3, f"qkv out {qkv[0]} != 3 * inner {inner}")
             _issue(issues, fc1[1] == hidden and fc2[0] == hidden, "mlp shapes do not match hidden size")
-            _issue(issues, adaln[1] == 8 and adaln[0] == hidden * 18, f"unexpected adaln shape {adaln}")
-            for module in (f"{prefix}.attn.qkv_proj", f"{prefix}.attn.out_proj", f"{prefix}.mlp.fc1", f"{prefix}.mlp.fc2"):
-                quant = modules[module]["params"].get("weight", {}).get("quant") or {}
-                good = quant.get("format") == CONVROT_FORMAT and quant.get("convrot") is True and quant.get("convrot_groupsize") == CONVROT_GROUPSIZE
-                _issue(issues, good, f"{module}: not an int8 ConvRot weight")
-                scale = modules[module]["params"].get("weight_scale")
-                _issue(issues, scale is not None and tuple(scale["shape"]) == (modules[module]["params"]["weight"]["shape"][0], 1), f"{module}: weight_scale shape mismatch")
+        for module in (f"{prefix}.attn.qkv_proj", f"{prefix}.attn.out_proj", f"{prefix}.mlp.fc1", f"{prefix}.mlp.fc2"):
+            quant = modules[module]["params"].get("weight", {}).get("quant") or {}
+            good = quant.get("format") == CONVROT_FORMAT and quant.get("convrot") is True and quant.get("convrot_groupsize") == CONVROT_GROUPSIZE
+            _issue(issues, good, f"{module}: not an int8 ConvRot weight")
+            scale = modules[module]["params"].get("weight_scale")
+            _issue(issues, scale is not None and tuple(scale["shape"]) == (modules[module]["params"]["weight"]["shape"][0], 1), f"{module}: weight_scale shape mismatch")
+        if first is not None or second is not None:
+            if not (first and second):
+                issues.append(f"{prefix}.adaln_proj: incomplete low-rank tensor set")
+                continue
+            _issue(issues, dense is None, f"{prefix}.adaln_proj: both dense and low-rank projections")
+            rank_sizes.add(first[0])
+            adaln_form = adaln_form or "lowrank"
+            mod_out = second[0]
+            _issue(issues, t_dim is not None and first[1] == t_dim,
+                   f"{prefix}.adaln_proj.linear_1 in {first[1]} != time embed {t_dim}")
+            _issue(issues, hidden is not None and second[0] == hidden * 18,
+                   f"{prefix}.adaln_proj.linear_2 out {second[0]} != {hidden} * 18")
+            _issue(issues, second[1] == first[0],
+                   f"{prefix}.adaln_proj rank mismatch {first} / {second}")
+        else:
+            adaln_form = adaln_form or ("curve" if curve else "dense")
+            mod_out = dense[0]
+            _issue(issues, t_dim is not None and dense[1] == t_dim,
+                   f"{prefix}.adaln_proj linear in {dense[1]} != time embed {t_dim}")
+            _issue(issues, hidden is not None and dense[0] == hidden * 18,
+                   f"{prefix}.adaln_proj out {dense[0]} != {hidden} * 18")
+    _issue(issues, len(rank_sizes) <= 1, f"inconsistent adaLN ranks: {sorted(rank_sizes)}")
+    adaln_rank = next(iter(rank_sizes), 0)
 
     refiner = sorted({int(m.split(".")[2]) for m in modules if m.startswith("token_refiner.blocks.")})
     _issue(issues, refiner == [0, 1], f"expected 2 token_refiner blocks, found {refiner}")
@@ -219,21 +284,25 @@ def _validate_dit(modules: dict[str, dict], issues: list[str]) -> dict[str, Any]
         if modules.get(f"token_refiner.blocks.{index}.attn.qkv_proj", {}).get("params", {}).get("weight", {}).get("quant"):
             issues.append(f"token_refiner block {index} unexpectedly quantized")
 
+    final_adaln = _shape(modules, "final_layer.adaln_proj.linear")
+    _issue(issues, final_adaln is not None, "final_layer.adaln_proj.linear is missing")
+    if final_adaln is not None and hidden is not None:
+        _issue(issues, final_adaln[0] == hidden * 2, f"final_layer adaln out {final_adaln[0]} != {hidden} * 2")
+        _issue(issues, t_dim is not None and final_adaln[1] == t_dim,
+               f"final_layer adaln in {final_adaln[1]} != time embed {t_dim}")
+
     video_out = _shape(modules, "final_layer.video_out")
     audio_out = _shape(modules, "final_layer.audio_out")
     cond = _shape(modules, "embed.condition_proj")
     video_patch = _shape(modules, "embed.video_patch_proj")
     audio_patch = _shape(modules, "embed.audio_patch_proj")
-    table = _shape(modules, "time_curve.table", "value")
-    _issue(issues, table is None or table[-1] == 8, f"time curve table is not 8-wide: {table}")
     _issue(issues, video_patch is None or audio_patch is None or video_patch[1] == (video_out[0] if video_out else -1), "video patch/out dims disagree")
     _issue(issues, audio_patch is None or audio_out is None or audio_patch[1] == audio_out[0], "audio patch/out dims disagree")
 
     qkv = _shape(modules, f"blocks.{blocks[0]}.attn.qkv_proj") if blocks else None
     out = _shape(modules, f"blocks.{blocks[0]}.attn.out_proj") if blocks else None
-    adaln = _shape(modules, f"blocks.{blocks[0]}.adaln_proj.linear") if blocks else None
-    final_adaln = _shape(modules, "final_layer.adaln_proj.linear")
     fc1 = _shape(modules, f"blocks.{blocks[0]}.mlp.fc1") if blocks else None
+    rope = _shape(modules, "rope.inv_freq", "value")
     return {
         "hidden_size": qkv[1] if qkv else None,
         "attention_inner": out[1] if out else None,
@@ -242,14 +311,19 @@ def _validate_dit(modules: dict[str, dict], issues: list[str]) -> dict[str, Any]
         "layers": len(blocks),
         "token_refiner_layers": len(refiner),
         "ffn_hidden": (fc1[0] // 2) if fc1 else None,
-        "time_embed_dim": adaln[1] if adaln else None,
-        "modulation_dims": (adaln[0] // qkv[1]) if adaln and qkv else None,
-        "final_modulation_dims": (final_adaln[0] // qkv[1]) if final_adaln and qkv else None,
+        "time_embed_dim": t_dim,
+        "modulation_dims": (mod_out // hidden) if mod_out and hidden else None,
+        "final_modulation_dims": (final_adaln[0] // hidden) if final_adaln and hidden else None,
         "curve_points": table[0] if table else None,
+        "adaln_form": adaln_form,
+        "adaln_rank": adaln_rank,
+        "interval_time_embedding": bool(rte_in and rte_out),
+        "timestep_input_dim": te_in[1] if te_in else None,
+        "time_embed_hidden": te_in[0] if te_in else None,
         "cond_width": cond[1] if cond else None,
         "video_token_dim": video_patch[1] if video_patch else None,
         "audio_token_dim": audio_patch[1] if audio_patch else None,
-        "rope_freqs": _shape(modules, "rope.inv_freq", "value")[0] if _shape(modules, "rope.inv_freq", "value") else None,
+        "rope_freqs": rope[0] if rope else None,
     }
 
 
@@ -469,9 +543,10 @@ def build_all_plans(
     if on_progress:
         on_progress(total, total, "done")
 
-    dit_ok = any(plans[key].get("ok") for key in ("dit_hybrid", "dit_ref2va", "dit_fl2va"))
+    dit_keys = [spec.key for spec in CHECKPOINT_SPECS if spec.kind == "dit"]
+    dit_ok = any(plans[key].get("ok") for key in dit_keys)
     required_ok = dit_ok and all(
-        plan.get("ok") for key, plan in plans.items() if plan.get("required") and key not in ("dit_ref2va", "dit_fl2va", "dit_hybrid")
+        plan.get("ok") for key, plan in plans.items() if plan.get("required") and key not in dit_keys
     )
     return {
         "models_dir": str(models_dir),

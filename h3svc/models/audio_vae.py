@@ -397,7 +397,7 @@ class AudioVAE(nn.Module):
 
 def load_audio_vae(model: AudioVAE, path: str | Path, index, device: str | torch.device = "cuda") -> dict[str, Any]:
     """Fill ``model`` from the stock audio VAE checkpoint (encoder and decoder)."""
-    from safetensors import safe_open
+    from .checkpoint import CheckpointReader
 
     from .weights import assign_param as _assign
     from .weights import get_module as _get_module
@@ -407,14 +407,14 @@ def load_audio_vae(model: AudioVAE, path: str | Path, index, device: str | torch
     path = Path(path)
     device = torch.device(device)
     stats = {"tensors": 0, "skipped": 0}
-    with safe_open(str(path), framework="pt", device="cpu") as fh:
+    with CheckpointReader(path) as reader:
         for key in index.tensors:
             if not key.startswith(prefixes):
                 stats["skipped"] += 1
                 continue
             base, _, param = key.rpartition(".")
             owner = _get_module(model, base) if base else model
-            _assign(owner, param, _materialize(fh.get_tensor(key), device, torch.float32))
+            _assign(owner, param, _materialize(reader.tensor(key), device, torch.float32))
             stats["tensors"] += 1
     model.to(device=device, dtype=torch.float32)
     model.eval()

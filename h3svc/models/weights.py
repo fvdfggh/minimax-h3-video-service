@@ -31,10 +31,10 @@ def assign_param(owner: nn.Module, param: str, value: torch.Tensor) -> None:
 
 
 def materialize(tensor: torch.Tensor, device: str | torch.device, dtype: torch.dtype | None = None) -> torch.Tensor:
-    """Detach a checkpoint tensor from the safetensors mmap.
+    """Detach a checkpoint tensor from the reader's mmap.
 
-    ``get_tensor`` hands out views into the file mapping; a same-device/same-dtype
-    ``to()`` is a no-op and would dangle once ``safe_open`` closes.
+    ``CheckpointReader.tensor`` hands out views into the mapping; a same-device /
+    same-dtype ``to()`` is a no-op and would dangle once the reader closes.
     """
     target = torch.device(device)
     if target.type == "cpu" and (dtype is None or tensor.dtype == dtype):

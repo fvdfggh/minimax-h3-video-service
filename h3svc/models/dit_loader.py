@@ -14,7 +14,8 @@ from typing import Any, Callable
 import torch
 import torch.nn as nn
 
-from .dit import MiniMaxH3Model
+from .checkpoint import CheckpointReader
+from .dit import Linear, MiniMaxH3Model
 from .tensor_index import CheckpointIndex, read_index
 from .weights import assign_param as _assign
 from .weights import get_module as _get_module
@@ -48,8 +49,12 @@ def model_kwargs_from_derived(derived: dict[str, Any], patch_size=PATCH_SIZE) ->
         "patch_size": tuple(patch_size),
         "text_dim": int(derived["cond_width"]),
         "time_embed_dim": int(derived["time_embed_dim"]),
+        "timestep_input_dim": int(derived.get("timestep_input_dim") or 256),
+        "time_embed_hidden_size": int(derived.get("time_embed_hidden") or 5376),
         "rope_inv_freq_len": int(derived.get("rope_freqs") or 16),
         "adaln_curve_grid": derived.get("curve_points"),
+        "adaln_rank": int(derived.get("adaln_rank") or 0),
+        "interval_time_embedding": bool(derived.get("interval_time_embedding")),
     }
 
 
@@ -85,6 +90,7 @@ def load_dit_weights(
     index: CheckpointIndex | None = None,
     cache_dir: str | Path | None = None,
     progress: Callable[[int, int], None] | None = None,
+    reader: CheckpointReader | None = None,
 ) -> dict[str, Any]:
     """Assign checkpoint tensors into ``root`` (in place).
 
@@ -92,9 +98,10 @@ def load_dit_weights(
     passing ``root=block, prefix="blocks.0"``. ``block_range`` loads only the
     listed DiT blocks and everything outside ``blocks.*``, which is what the
     CPU-offload path uses. Tensors are materialized on ``device`` directly.
-    """
-    from safetensors import safe_open
 
+    Pass ``reader`` to reuse one mapping across blocks; otherwise this call maps
+    the file for its own duration.
+    """
     path = Path(path)
     index = index or read_index(path, cache_dir=Path(cache_dir) if cache_dir else None)
     prefix_dot = f"{prefix}." if prefix else ""
@@ -109,7 +116,9 @@ def load_dit_weights(
         "loaded": [],
     }
     total = len(keys)
-    with safe_open(str(path), framework="pt", device="cpu") as fh:
+    own_reader = reader is None
+    reader = reader or CheckpointReader(path)
+    try:
         for done, key in enumerate(keys, 1):
             rel = key[len(prefix_dot):]
             if not _in_block_range(rel, block_range):
@@ -128,14 +137,14 @@ def load_dit_weights(
                 quant = info.quant or {}
                 if not quant:
                     raise ValueError(f"{key}: int8 weight has no comfy_quant spec")
-                weight = _materialize(fh.get_tensor(key), device)
-                scale = _materialize(fh.get_tensor(scale_key), device)
+                weight = _materialize(reader.tensor(key), device)
+                scale = _materialize(reader.tensor(scale_key), device)
                 module.load_int8(weight, scale, quant)
                 stats["int8_modules"] += 1
                 stats["tensors"] += 2
                 stats["bytes"] += weight.numel() + scale.numel() * scale.element_size()
             elif rel in FP32_BUFFERS:
-                value = _materialize(fh.get_tensor(key), device, torch.float32)
+                value = _materialize(reader.tensor(key), device, torch.float32)
                 owner = _get_module(root, base) if base else root
                 _assign(owner, param, value)
                 stats["buffers"] += 1
@@ -143,12 +152,18 @@ def load_dit_weights(
                 stats["bytes"] += value.numel() * value.element_size()
             elif param in ("weight", "bias"):
                 owner = _get_module(root, base) if base else root
-                # Store at the module's constructed dtype: the checkpoint's fp32
-                # islands (patch projs, final heads, time embedder) stay fp32,
-                # while trunk weights keep the compute dtype.
+                # ComfyUI loads every Linear through mixed-precision ops, whose
+                # Parameter dtype is the compute dtype: the on-disk tensor is
+                # stored at fp16 and cast up per forward. The checkpoint's fp32
+                # islands (patch projs, final heads) are therefore fp16-rounded
+                # in memory; keeping them full fp32 shifts every patch embed.
                 current = getattr(owner, param, None)
                 target = current.dtype if isinstance(current, torch.Tensor) else dtype
-                value = _materialize(fh.get_tensor(key), device, target)
+                tensor = reader.tensor(key)
+                if isinstance(owner, Linear) and target != dtype:
+                    value = _materialize(tensor, device, dtype).to(target)
+                else:
+                    value = _materialize(tensor, device, target)
                 _assign(owner, param, value)
                 stats["dense_params"] += 1
                 stats["tensors"] += 1
@@ -158,6 +173,9 @@ def load_dit_weights(
             stats["loaded"].append(rel)
             if progress is not None:
                 progress(done, total)
+    finally:
+        if own_reader:
+            reader.close()
     return stats
 
 

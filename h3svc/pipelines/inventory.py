@@ -67,6 +67,9 @@ def _classify(keys: list[str]) -> str:
     has = lambda prefix: any(k.startswith(prefix) for k in keys)
     if "adaln_t_table" in key_set and has("blocks.") and has("final_layer."):
         return "dit_curve"
+    if (has("time_embedder.proj_in.") or has("r_time_embedder.proj_in.")) \
+            and has("blocks.") and has("final_layer."):
+        return "dit_interval"
     if has("model.embed_tokens.") and has("model.layers.0.") and has("visual.blocks.0."):
         return "qwen3vl_text_encoder"
     if has("decoder.transformer_blocks.") and has("encoder.down."):
@@ -175,7 +178,77 @@ def probe_kernel() -> dict[str, Any]:
     return result
 
 
-def scan_models(models_dir: Path, tokenizer_dir: Path) -> dict[str, Any]:
+#: File types a LoRA can live in. ``<models>/loras`` is what ``_loras_param``
+#: resolves against, so this must match what the service will actually accept.
+LORA_EXTENSIONS = (".safetensors", ".ckpt", ".pt", ".pth", ".bin")
+
+
+def scan_loras(models_dir: Path) -> list[dict[str, Any]]:
+    """List the LoRA files this service can actually load, by bare file name.
+
+    The剧本台 shows this as the LoRA picker; the value it writes back is the
+    ``name`` here, which ``_loras_param`` resolves under ``<models>/loras``.
+    """
+    folder = models_dir / "loras"
+    if not folder.is_dir():
+        return []
+    out: list[dict[str, Any]] = []
+    for path in sorted(folder.iterdir(), key=lambda p: p.name.lower()):
+        if not path.is_file() or path.suffix.lower() not in LORA_EXTENSIONS:
+            continue
+        try:
+            size = path.stat().st_size
+        except OSError:
+            continue
+        out.append({"name": path.name, "bytes": size})
+    return out
+
+
+def scan_unet(models_dir: Path, cache_dir: Path | None = None) -> list[dict[str, Any]]:
+    """Every DiT file in ``<models>/unet`` with its structural verdict.
+
+    The service used to know only the two hard-coded filenames; ``/v1/models``
+    now reports the directory itself. Each entry says whether the pure-
+    implementation DiT can map this file (``ok``) and, when it cannot, the
+    concrete issues -- so a different-architecture file is surfaced with a
+    reason instead of being silently dropped from the list.
+    """
+    from ..models.plans import build_file_plan
+    from ..models.tensor_index import read_index
+
+    folder = models_dir / "unet"
+    if not folder.is_dir():
+        return []
+    out: list[dict[str, Any]] = []
+    for path in sorted(folder.iterdir(), key=lambda p: p.name.lower()):
+        if not path.is_file() or path.suffix.lower() != ".safetensors":
+            continue
+        entry: dict[str, Any] = {"name": path.name}
+        try:
+            entry["bytes"] = path.stat().st_size
+        except OSError:
+            continue
+        try:
+            index = read_index(path, cache_dir)
+            spec = CheckpointSpec(key=f"dit_{path.stem}", kind="dit",
+                                  folder="unet", filename=path.name, required=False)
+            plan = build_file_plan("dit", spec, index)
+            derived = plan.get("derived") or {}
+            entry.update(
+                tensors=plan.get("tensors"),
+                ok=bool(plan.get("ok")),
+                unknown=len((plan.get("coverage") or {}).get("unknown") or []),
+                issues=list(plan.get("issues") or [])[:10],
+                layers=derived.get("layers"),
+                fewstep=bool(derived.get("interval_time_embedding")),
+            )
+        except Exception as exc:  # noqa: BLE001 - one bad file must not sink the list
+            entry.update(ok=False, issues=[f"{type(exc).__name__}: {exc}"])
+        out.append(entry)
+    return out
+
+
+def scan_models(models_dir: Path, tokenizer_dir: Path, cache_dir: Path | None = None) -> dict[str, Any]:
     checkpoints: dict[str, Any] = {}
     for spec in CHECKPOINT_SPECS:
         path = models_dir / spec.folder / spec.filename
@@ -186,7 +259,7 @@ def scan_models(models_dir: Path, tokenizer_dir: Path) -> dict[str, Any]:
     def usable(keys: tuple[str, ...]) -> bool:
         return any(checkpoints[key].get("format", "unknown") != "unknown" and not checkpoints[key].get("error") for key in keys)
 
-    dit_ready = usable(("dit_ref2va", "dit_fl2va", "dit_hybrid"))
+    dit_ready = usable(tuple(spec.key for spec in CHECKPOINT_SPECS if spec.kind == "dit"))
     tokenizer = scan_tokenizer(tokenizer_dir)
     required_ready = (
         dit_ready
@@ -204,6 +277,8 @@ def scan_models(models_dir: Path, tokenizer_dir: Path) -> dict[str, Any]:
     return {
         "models_dir": str(models_dir),
         "checkpoints": checkpoints,
+        "unet": scan_unet(models_dir, cache_dir),
+        "loras": scan_loras(models_dir),
         "tokenizer": tokenizer,
         "dit_ready": dit_ready,
         "generation_ready": bool(required_ready),

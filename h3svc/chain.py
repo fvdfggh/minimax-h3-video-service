@@ -35,9 +35,11 @@ Differences from the director, and why:
 * ``seal()`` still exists (the handoff eligibility gate), but a series is fully
   known up front, so it is called once right after the segment tasks start.
 * There is no in-flight gate: segments are asyncio tasks, not 19 threads.
-* The decode consumer is the series itself (``pipelines/series.py``): one
-  worker per card pops announced cards and decodes finished segments while the
-  remaining chains keep sampling, exactly like the director's follow-decode.
+* The decode consumer is the series itself (``pipelines/series.py``).  The
+  handoff machinery is the director's follow-decode, but h3svc starts its
+  decode workers only **after every segment has sampled**: the job runs a pure
+  TE phase, a pure DiT phase and then a pure VAE phase, and a card never swaps
+  between DiT streaming and a decode mid-chain.
 
 A card is only usable when no other job is on it: JobManager reports that via
 ``replica_available`` and the series **claims** borrowed cards so the submit()
@@ -92,6 +94,7 @@ class ChainScheduler:
         ondemand: bool = True,
         lpt: bool = True,
         timeout: float | None = None,
+        serial: bool = False,
         should_cancel: Callable[[], None] | None = None,
         on_event: Callable[[str], None] | None = None,
     ) -> None:
@@ -105,6 +108,10 @@ class ChainScheduler:
         self.ondemand = ondemand
         self.lpt = lpt
         self.timeout = timeout
+        #: 成品 (``x0_lag`` final) chains wait for the upstream latent, so a
+        #: chain samples at most one segment at a time and never needs more than
+        #: one card at once; its other idle cards are spare for decode.
+        self.serial = serial
         self._should_cancel = should_cancel
         self._event = on_event or (lambda message: None)
 
@@ -360,12 +367,32 @@ class ChainScheduler:
         A bound chain only ever takes cards from its own set, and a card in a
         live chain's set is not ``_card_idle`` -- so it cannot be stolen here.
         """
+        if self.serial and self._serial_spare(card):
+            return True
         if not self._card_idle(card):
             return False
         pending = [cid for cid in self._submitted
                    if self._live(cid) and cid not in self._bound]
         spare = [c for c in self.cards if c != card and self._card_idle(c)]
         return len(spare) >= len(pending)
+
+    def _serial_spare(self, card: int) -> bool:
+        """A 成品 chain samples serially, so all but one of its cards are spare.
+
+        The chain keeps every card it joined, which makes those cards invisible
+        to ``_card_idle``; but with ``x0_lag`` final it can only ever have one
+        segment on a card.  ``card`` is spare when it belongs to the single live
+        chain, nothing runs on it, and the chain still holds another card it can
+        dispatch the next segment to.  Only one chain qualifies: with two serial
+        chains the one-card reserve per chain is the normal rule's job.
+        """
+        if len(self._chains) != 1 or not self._live(0) or 0 not in self._bound:
+            return False
+        if card not in self._cards_of(0) or self._on_card.get(card, 0) != 0:
+            return False
+        free = [c for c in self._cards_of(0)
+                if c != card and self._on_card.get(c, 0) == 0 and c not in self._reserved]
+        return bool(free)
 
     def _can_hand_off(self, card: int) -> bool:
         return card not in self._handoff and self._handoff_ok(card)
@@ -390,19 +417,27 @@ class ChainScheduler:
         if self._handoff:
             self._cv.notify_all()
 
-    async def pop_idle_card(self, timeout: float | None = None) -> int | None:
+    async def pop_idle_card(self, timeout: float | None = None,
+                            final_only: bool = False) -> int | None:
         """A decode worker asks for a card; ``None`` on timeout / no card.
 
         Re-validates at pop time: the card may have been taken back by
         sampling or claimed by another consumer since it was announced.
+
+        ``final_only`` asks for a card the chain can never dispatch to again
+        (``_no_demand``): the consumer may then drop its resident DiT window,
+        because nothing will re-stream it.  While sampling still runs a spare
+        card is offered too, but decoding there must keep the window intact for
+        the next segment.
         """
         deadline = None if timeout is None else monotonic() + float(timeout)
         async with self._cv:
             while True:
-                while self._handoff:
-                    card = self._handoff.pop(0)
-                    if not self._handoff_ok(card):
+                self._handoff = [k for k in self._handoff if self._handoff_ok(k)]
+                for card in list(self._handoff):
+                    if final_only and not self._no_demand():
                         continue
+                    self._handoff.remove(card)
                     if card != self.home and card not in self._claimed:
                         # the series owns it for the rest of the job: submit()
                         # must not route another job onto the decode card

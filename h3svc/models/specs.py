@@ -30,6 +30,15 @@ CHECKPOINT_SPECS: tuple[CheckpointSpec, ...] = (
         "minimax_h3_hybrid_fl2va_ref2va_b20-49-int8.safetensors",
         required=False,
     ),
+    # H3-Tiny pruned 17B few-step student (42 blocks, rank-8 adaLN, interval time
+    # embedding); an optional extra DiT like the hybrid.
+    CheckpointSpec(
+        "dit_tiny_fewstep_ref2va",
+        "dit",
+        "unet",
+        "minimax_h3_tiny_17b_fewstep_ref2va_int8_convrot.safetensors",
+        required=False,
+    ),
     CheckpointSpec("text_encoder", "text_encoder", "text_encoders", "qwen3vl_32b_minimax_h3_int8_convrot.safetensors"),
     CheckpointSpec("video_vae", "video_vae", "vae", "minimax_h3_video_vae_int8_convrot (2).safetensors"),
     CheckpointSpec("sol_vae", "sol_vae", "vae", "minimax_h3_sol_vae_int8_convrot.safetensors", required=False),

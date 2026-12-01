@@ -59,10 +59,6 @@ def _bind() -> ctypes.CDLL:
             int32, int32, uint64,
         ]
         lib.star7_sol_sm75_prepare_routes.restype = int32
-        lib.star7_sol_sm75_pack_lut.argtypes = [
-            *([uint64] * 3), *([int32] * 4), uint64,
-        ]
-        lib.star7_sol_sm75_pack_lut.restype = int32
         lib.star7_sol_sm75_quantize.argtypes = [
             *([uint64] * 3), *([int32] * 4), uint64,
         ]
@@ -145,6 +141,28 @@ def _quantize_v(value: torch.Tensor, padded_length: int) -> tuple[torch.Tensor, 
     return out, scale
 
 
+def _pack_lut(
+    exact_mask: torch.Tensor, row_count: torch.Tensor, blocks: int, stride: int,
+) -> torch.Tensor:
+    """Place each row's exact key blocks in ascending order.
+
+    The bundled pack_mask_lut kernel passes per-warp counts through shared
+    memory and starts returning permuted rows once key_blocks exceeds one warp
+    (32), so the online-softmax order -- and the output -- depends on thread
+    timing.  Building the table here pins the order for every length.
+    """
+    rows = exact_mask.shape[0] * exact_mask.shape[1] * blocks
+    selected = exact_mask.reshape(rows, blocks).to(torch.int32)
+    counts = row_count.reshape(rows)
+    if not torch.equal(selected.sum(1, dtype=torch.int32), counts):
+        raise RuntimeError("Sol routing mask disagrees with its row counts")
+    rank = selected.cumsum(1, dtype=torch.int32) - 1
+    lut = torch.full((rows, stride), -1, dtype=torch.int32, device=exact_mask.device)
+    row_idx, key_idx = selected.nonzero(as_tuple=True)
+    lut[row_idx, rank[row_idx, key_idx]] = key_idx.to(torch.int32)
+    return lut.reshape(*exact_mask.shape[:-1], stride)
+
+
 def _route(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, *, tau: float,
            sink_start: int | None, sink_tokens: int) -> dict:
     batch, heads, length, head_dim = q.shape
@@ -185,18 +203,11 @@ def _route(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, *, tau: float,
     )
     if minimum <= 0 or maximum > blocks:
         raise RuntimeError(f"Sol SM75 routing produced invalid counts {minimum}..{maximum}")
-    lut = torch.empty((batch, heads, blocks, maximum), dtype=torch.int32, device=q.device)
-    rows = batch * heads * blocks
-    code = int(lib.star7_sol_sm75_pack_lut(
-        exact_mask.data_ptr(), row_count.data_ptr(), lut.data_ptr(),
-        rows, blocks, maximum, 0, stream,
-    ))
-    if code:
-        raise RuntimeError(f"Sol SM75 LUT packing failed with code={code}")
+    lut = _pack_lut(exact_mask, row_count, blocks, maximum)
     return {
         "row_count": row_count,
         "lut": lut,
-        "density": float(total) / (rows * blocks),
+        "density": float(total) / (batch * heads * blocks),
         "minimum": minimum,
         "maximum": maximum,
         "exact_mask": exact_mask,

@@ -145,7 +145,12 @@ class Attention(nn.Module):
         qkv = linear_act(self.to_qkv, x, "rms_norm", norm_weight, self.eps)
         qkv = qkv.view(batch_size, seq_len, -1, 3 * self.dim_head)
         query, key, value = torch.chunk(qkv, 3, dim=-1)
-        query, key = ck.rms_rope_split_half_(
+        query, key = self.rms_rope(query, key, rotary_pos_emb)
+        return self.attention(query.transpose(1, 2), key.transpose(1, 2), value.transpose(1, 2))
+
+    def rms_rope(self, query, key, rotary_pos_emb):
+        # fused per-head RMSNorm + partial split-half rope (comfy ``Attention.rms_rope``)
+        return ck.rms_rope_split_half_(
             query,
             key,
             rotary_pos_emb,
@@ -153,16 +158,15 @@ class Attention(nn.Module):
             epsilon=self.eps,
             rot_dim=rotary_pos_emb.shape[-3] * 2,
         )
-        query = query.transpose(1, 2)
-        key = key.transpose(1, 2)
-        value = value.transpose(1, 2)
+
+    def attention(self, query, key, value):
+        # [B, heads, L, dh] (any key length) -> [B, L, heads*dh]
+        batch_size, _, seq_len, _ = query.shape
         if self.to_qkv.is_int8 and ck.int8_attention_is_available(query.device):
             out = ck.int8_attention(query, key, value)
-            out = out.transpose(1, 2).reshape(batch_size, seq_len, -1)
         else:
             out = F.scaled_dot_product_attention(query, key, value)
-            out = out.transpose(1, 2).reshape(batch_size, seq_len, -1)
-        return torch.nan_to_num(out)
+        return torch.nan_to_num(out.transpose(1, 2).reshape(batch_size, seq_len, -1))
 
 
 class TransformerBlock(nn.Module):
@@ -178,7 +182,9 @@ class TransformerBlock(nn.Module):
         self.scale2 = nn.Parameter(torch.ones(dim))
 
     def forward(self, x, rotary_pos_emb):
-        out = self.attn.attend(x, rotary_pos_emb, self.norm1)
+        return self.post_attention(self.attn.attend(x, rotary_pos_emb, self.norm1), x)
+
+    def post_attention(self, out, x):
         x = linear_act(self.attn.to_out, out, None, residual=x, residual_scale=self.scale1.to(x.dtype))
         h = linear_act(self.ff.w1, x, "rms_norm", self.norm2, self.eps)
         return linear_act(self.ff.w2, h, "swiglu", residual=x, residual_scale=self.scale2.to(x.dtype))
@@ -231,7 +237,171 @@ class ViT3DDecoder(nn.Module):
         )
 
 
-# 3D causal CNN encoder (reference ``comfy/ldm/minimax/vae.py``, plain convs)
+class NonCausalViT3DDecoder(nn.Module):
+    """Sol-H3-VAE decoder, ported verbatim from ``comfy/ldm/minimax/vae.py``.
+
+    The ViT decoder pruned to 24 layers and distilled to decode a whole clip at
+    once, so there is no spatial tiling and no temporal overlap recompute.
+    Attention is local: 16x16-token spatial windows over 5-latent temporal
+    windows (odd layers shift both by half a window), plus 5 global tokens per
+    native 5-latent block. Rope ids are window-local.
+
+    Tokens live in block-major rows (a block's tokens, then its global rows),
+    so every linear layer runs on plain row chunks and only the residual stream
+    and one layer's q/k/v ever span the clip.
+    """
+
+    max_windows = 64  # spatial windows per attention call
+    ring = 2  # blocks of q/k/v/attention output live at once: a window spans at most two blocks
+
+    def __init__(self, patch_size=16, patch_size_t=4, in_channels=24, out_channels=3, num_layers=24,
+                 heads=32, dim_head=64, bias=True, eps=1e-5, num_register_tokens=NUM_REGISTER_TOKENS,
+                 window=16, block=5, time_shift=2, frames_to_trim=3, init=True):
+        super().__init__()
+        dim = heads * dim_head
+        self.patch_size, self.patch_size_t, self.out_channels = patch_size, patch_size_t, out_channels
+        self.heads, self.dim_head, self.dim = heads, dim_head, dim
+        self.window, self.block, self.time_shift, self.frames_to_trim = window, block, time_shift, frames_to_trim
+        self.num_global = num_register_tokens + 1
+        self.eps = eps
+        self.x_embedder = Linear(in_channels, dim, bias=bias, init=init)
+        self.register_tokens = nn.Parameter(torch.empty(1, num_register_tokens, dim))
+        self.blocks = nn.ModuleList(
+            [TransformerBlock(heads=heads, dim_head=dim_head, bias=bias, eps=eps, init=init) for _ in range(num_layers)]
+        )
+        self.norm_out = nn.LayerNorm(dim, elementwise_affine=True, eps=eps)
+        self.proj_out = Linear(dim, out_channels * patch_size_t * patch_size * patch_size, bias=bias, init=init)
+        self.pos_embed = RotaryEmbeddingND(int(dim_head * ROPE_DIM_RATIO), ROPE_THETA, n_dim=3)
+
+    def _build_geometry(self, T, H, W):
+        """CPU index tables for one latent shape: clip rows are block-major (a block's tokens in (t, y, x) order,
+        then its global rows); q/k/v and attention outputs live in ring slots, slot b % ring holding block b."""
+        ws, tb, S, R, HW = self.window, self.block, self.num_global, self.ring, H * W
+        nb = -(-T // tb)
+        starts = [min(b * tb, T) * HW + b * S for b in range(nb + 1)]
+        slot_rows = tb * HW + S
+        t = torch.arange(T)
+        tblk = t // tb
+        row = (torch.tensor(starts)[tblk] + (t - tblk * tb) * HW)[:, None, None] + torch.arange(HW).view(H, W)
+        slot = row + ((tblk % R) * slot_rows - torch.tensor(starts)[tblk])[:, None, None]
+        glob = torch.tensor(starts[1:])[:, None] - S + torch.arange(S)
+        gslot = glob + ((torch.arange(nb) % R) * slot_rows - torch.tensor(starts[:nb]))[:, None]
+        geo = {"rows": list(zip(starts, starts[1:])), "slot_rows": slot_rows, "tok": row.reshape(-1),
+               "glob": glob.reshape(-1), "gslot": gslot, "shifts": []}
+
+        def spans(n, shift, size):  # [lo, hi) of the windows along one axis, shifted by `shift`, clipped to [0, n)
+            edges = ((max(i * size - shift, 0), min((i + 1) * size - shift, n)) for i in range(-(-(n + shift) // size)))
+            return [(lo, hi) for lo, hi in edges if hi > lo]
+
+        for s, st in ((0, 0), (ws // 2, self.time_shift)):
+            # window-local rope ids in [-1, 1]; global rows keep 0, i.e. no rotation
+            axes = [((torch.arange(n) + o) % m + 0.5) / m * 2 - 1 for n, o, m in ((T, st, tb), (H, s, ws), (W, s, ws))]
+            ids = torch.zeros(starts[-1], 3)
+            ids[row.reshape(-1)] = torch.stack(torch.meshgrid(*axes, indexing="ij"), -1).reshape(-1, 3)
+            # a temporal window runs once its last block is in; a block's out-proj runs once its last window has
+            windows_at, done_at = [[] for _ in range(nb)], [0] * nb
+            for t_lo, t_hi in spans(T, st, tb):
+                blocks = sorted({t_lo // tb, (t_hi - 1) // tb})
+                gk = gslot[blocks].reshape(-1)
+                groups = {}  # spatial windows batched by shape; keys = own tokens + the blocks' global rows
+                for y_lo, y_hi in spans(H, s, ws):
+                    for x_lo, x_hi in spans(W, s, ws):
+                        qi = slot[t_lo:t_hi, y_lo:y_hi, x_lo:x_hi].reshape(-1)
+                        groups.setdefault(len(qi), []).append((qi, torch.cat([qi, gk])))
+                for wins in groups.values():
+                    for c in range(0, len(wins), self.max_windows):
+                        windows_at[blocks[-1]].append(tuple(torch.stack(t) for t in zip(*wins[c:c + self.max_windows])))
+                for b in blocks:
+                    done_at[b] = max(done_at[b], blocks[-1])
+            blocks_at = [[c for c in range(nb) if done_at[c] == b] for b in range(nb)]
+            geo["shifts"].append({"ids": ids, "windows_at": windows_at, "blocks_at": blocks_at})
+        return geo
+
+    def iter_decode(self, z):
+        """z: [1, C, T, H, W] -> yields (first frame index, pixels [1, 3, F, 16H, 16W]) per native block.
+
+        Only the residual stream spans the clip; each layer streams over blocks with a ring of q/k/v slots."""
+        _, C, T, H, W = z.shape
+        heads, dh, D, S, R = self.heads, self.dim_head, self.dim, self.num_global, self.ring
+        dev = z.device
+        geo = self._build_geometry(T, H, W)
+        rows, slot_rows = geo["rows"], geo["slot_rows"]
+        gslot = geo["gslot"].to(dev)
+        shifts = [(sh["ids"].to(dev), [[(qi.to(dev), ki.to(dev)) for qi, ki in wins] for wins in sh["windows_at"]],
+                   sh["blocks_at"]) for sh in geo["shifts"]]
+        x = torch.empty(rows[-1][1], D, dtype=z.dtype, device=dev)
+        x[geo["tok"].to(dev)] = self.x_embedder(z[0].permute(1, 2, 3, 0).reshape(-1, C))
+        x[geo["glob"].to(dev)] = torch.cat([self.register_tokens[0].to(x), x.new_zeros(1, D)], 0).repeat(len(rows), 1)
+        q, k, v = (torch.empty(R * slot_rows, heads, dh, dtype=z.dtype, device=dev) for _ in range(3))
+        attn_out = torch.empty(R * slot_rows, D, dtype=z.dtype, device=dev)
+        for li, blk in enumerate(self.blocks):
+            attn, (ids, windows_at, blocks_at) = blk.attn, shifts[li % 2]
+            for b, (r0, r1) in enumerate(rows):
+                s0 = (b % R) * slot_rows
+                s1 = s0 + r1 - r0
+                qkv = linear_act(attn.to_qkv, x[r0:r1], "rms_norm", blk.norm1, self.eps)
+                qq, kk, vv = qkv.view(1, r1 - r0, heads, 3 * dh).chunk(3, -1)
+                qq, kk = attn.rms_rope(qq, kk, self.pos_embed(ids[None, r0:r1].to(z.dtype)))
+                q[s0:s1], k[s0:s1], v[s0:s1] = qq[0], kk[0], vv[0]
+                for qi, ki in windows_at[b]:
+                    attn_out[qi] = attn.attention(*(t.transpose(1, 2) for t in (q[qi], k[ki], v[ki])))
+                # the global rows attend to their whole block: too few queries to be worth re-quantizing the block
+                gs = gslot[b]
+                attn_out[gs] = _plain_attention(*(t[None].transpose(1, 2) for t in (q[gs], k[s0:s1], v[s0:s1])), heads)[0]
+                for c in blocks_at[b]:
+                    c0, c1 = rows[c]
+                    cs = (c % R) * slot_rows
+                    x[c0:c1] = blk.post_attention(attn_out[cs:cs + c1 - c0], x[c0:c1])
+        del q, k, v, attn_out, shifts
+        f0 = 0
+        for r0, r1 in rows:
+            y = unpatchify(self.proj_out(self.norm_out(x[r0:r1 - S]))[None], 1, (r1 - r0 - S) // (H * W), H, W,
+                           self.out_channels, self.patch_size_t, self.patch_size)
+            y = y[:, :, self.frames_to_trim:]  # the first latent of a block keeps one of its four frames
+            yield f0, y
+            f0 += y.shape[2]
+
+
+def _plain_attention(query, key, value, heads):
+    """``optimized_attention(..., skip_reshape=True)``: plain SDPA on [B, heads, L, dh] -> [B, L, heads*dh]."""
+    out = F.scaled_dot_product_attention(query, key, value)
+    return out.transpose(1, 2).reshape(query.shape[0], query.shape[2], -1)
+
+
+# 3D causal CNN encoder (reference ``comfy/ldm/minimax/vae.py``, kitchen convs)
+#
+# The reference does not run the encoder through plain NCDHW convs: on CUDA
+# fp16 it fuses GroupNorm+SiLU+reflect/zero padding into one comfy_kitchen
+# kernel that emits NDHWC, then convolves with a channels_last_3d weight.
+# That changes the rounding of every activation, and a four-step turbo run
+# amplifies the difference, so the same kernels are used here.
+
+
+def _kitchen_ndhwc(x: torch.Tensor) -> bool:
+    return (hasattr(ck, "group_norm_silu_pad3d") and torch.version.hip is None
+            and x.is_cuda and x.dtype in (torch.float16, torch.bfloat16))
+
+
+def _fused_norm_pad(x, norm, spatial_pad, front):
+    # per-frame GroupNorm + SiLU + padding in one kitchen pass, NDHWC out
+    if not _kitchen_ndhwc(x) or x.shape[1] % 8:
+        return None
+    if norm is None:
+        return ck.group_norm_silu_pad3d(
+            x, None, None, 1, 0.0, (*spatial_pad, front), silu=False)
+    weight = norm.weight.to(device=x.device, dtype=x.dtype)
+    bias = norm.bias.to(device=x.device, dtype=x.dtype) if norm.bias is not None else None
+    return ck.group_norm_silu_pad3d(
+        x, weight, bias, norm.num_groups, norm.eps, (*spatial_pad, front), silu=True)
+
+
+def _fp16_accum_conv(conv, x, weight, bias, residual):
+    # kitchen fp16-accumulate conv, same opt-in as the fp16 GEMMs
+    if not hasattr(ck, "fp16_conv3d") or not (
+            getattr(torch.backends.cuda.matmul, "allow_fp16_accumulation", False)
+            and x.dtype == torch.float16 and x.is_cuda):
+        return None
+    return ck.fp16_conv3d(x, weight, bias, residual, conv.stride)
 
 
 class CausalConv3d(nn.Module):
@@ -254,14 +424,36 @@ class CausalConv3d(nn.Module):
         if spatial_pad is None:
             spatial_pad = (pad_w, pad_w, pad_h, pad_h)
         front = 0 if x.shape[2] == 1 else pad_t * 2
-        if pre_norm is not None:
-            x = F.silu(pre_norm(x))
-        if any(spatial_pad):
-            x = F.pad(x, (*spatial_pad, 0, 0), mode="reflect")
-        if front:
-            x = F.pad(x, (0, 0, 0, 0, front, 0), mode="constant")
-        weight = self.weight[:, :, -1:, :, :] if (x.shape[2] == 1 and pad_t) else self.weight
-        out = F.conv3d(x, weight, self.bias, self.stride)
+
+        ndhwc = _kitchen_ndhwc(x)
+        if ndhwc and self.weight.is_cuda \
+                and not self.weight.is_contiguous(memory_format=torch.channels_last_3d):
+            self.weight.data = self.weight.data.contiguous(memory_format=torch.channels_last_3d)
+
+        if pre_norm is not None or front or any(spatial_pad):
+            fused = _fused_norm_pad(x, pre_norm, spatial_pad, front)
+            if fused is not None:
+                x = fused
+            else:
+                if pre_norm is not None:
+                    x = F.silu(pre_norm(x), inplace=True)
+                if any(spatial_pad):
+                    x = F.pad(x, (*spatial_pad, 0, 0), mode="reflect")
+                if front:
+                    x = F.pad(x, (0, 0, 0, 0, front, 0), mode="constant")
+
+        if x.shape[2] == 1 and pad_t:
+            # single frame: the causal front padding is all zeros — truncate the
+            # temporal taps instead of convolving zero frames
+            weight = self.weight[:, :, -1:, :, :]
+            out = F.conv3d(x, weight, self.bias, self.stride)
+        elif ndhwc:
+            weight = self.weight.contiguous(memory_format=torch.channels_last_3d)
+            out = _fp16_accum_conv(self, x, weight, self.bias, residual)
+            if out is None:
+                out = F.conv3d(x, weight, self.bias, self.stride)
+        else:
+            out = F.conv3d(x, self.weight, self.bias, self.stride)
         if residual is not None:
             out = out + residual
         return out
@@ -391,12 +583,15 @@ class VideoVAE(nn.Module):
         tile_size: int = 256,
         tile_overlap_min: int = 64,
         init_weights: bool = True,
+        noncausal: bool = False,
     ):
         super().__init__()
         self.device = torch.device(device)
         self.dtype = dtype
         self.vae_ratio = 16
         self.vae_ratio_t = 4
+        # Sol-H3-VAE: a distilled decoder that takes the whole clip at once, no tiling or temporal chunking
+        self.noncausal = noncausal
 
         self.clip_length = clip_length
         self.token_drop = token_drop
@@ -409,7 +604,8 @@ class VideoVAE(nn.Module):
         self.tile_overlap_min = tile_overlap_min
 
         self.post_quant_conv = nn.Conv3d(24, 24, 1)
-        self.decoder = ViT3DDecoder(
+        decoder_cls = NonCausalViT3DDecoder if noncausal else ViT3DDecoder
+        self.decoder = decoder_cls(
             patch_size=self.vae_ratio, patch_size_t=self.vae_ratio_t, in_channels=24, out_channels=3,
             num_layers=num_layers, heads=heads, dim_head=dim_head, init=init_weights,
         )
@@ -446,9 +642,11 @@ class VideoVAE(nn.Module):
 
     def to_compute(self) -> "VideoVAE":
         # int8 data stays int8 and its scale stays fp32; only dense params/buffers take the compute dtype.
-        # The encoder stays parked: decode never needs it, and its 360 MB of fp16
-        # would otherwise sit on the card while the DiT wants the whole VRAM.
-        fp32_buffers = ("latents_mean", "latents_std", "pixel_mean", "pixel_std")
+        # ComfyUI casts the whole VAE -- rope frequencies and pixel constants included -- to
+        # ``vae_dtype``, so those buffers must be fp16-rounded here too or the rope table (and every
+        # decoded pixel) drifts. The encoder stays parked: decode never needs it, and its 360 MB of
+        # fp16 would otherwise sit on the card while the DiT wants the whole VRAM.
+        fp32_buffers = ("latents_mean", "latents_std")
         for name, param in self.named_parameters():
             if name.startswith(("encoder.", "quant_conv.")):
                 continue
@@ -459,7 +657,7 @@ class VideoVAE(nn.Module):
             else:
                 param.data = param.data.to(device=self.device, dtype=self.dtype)
         for name, buf in self.named_buffers():
-            if name in fp32_buffers or name.endswith("inv_freq"):
+            if name in fp32_buffers:
                 buf.data = buf.data.to(device=self.device, dtype=torch.float32)
             else:
                 buf.data = buf.data.to(device=self.device, dtype=self.dtype)
@@ -641,7 +839,10 @@ class VideoVAE(nn.Module):
 
     def decode_output_shape(self, input_shape):
         b, c, t, h, w = input_shape
-        if t == 1:
+        if self.noncausal:
+            # four frames per latent, the first latent of every 5-latent block keeps one
+            frames = t * self.vae_ratio_t - self.decoder.frames_to_trim * -(-t // self.decoder.block)
+        elif t == 1:
             frames = 1
         else:
             pad_tokens, num_chunks = self._decode_temporal_chunks(t)
@@ -766,8 +967,11 @@ class VideoVAE(nn.Module):
             else:
                 moments = self.encode_temporal(x)
             mean = torch.chunk(moments.float(), 2, dim=1)[0]
-            latents_mean = self.latents_mean.to(mean).view(1, -1, 1, 1, 1)
-            latents_std = self.latents_std.to(mean).view(1, -1, 1, 1, 1)
+            # ComfyUI casts the whole VAE (buffers included) to the compute dtype,
+            # so its normalization constants are fp16-rounded. Match that here,
+            # even though ``to_compute`` parks these buffers as float32.
+            latents_mean = self.latents_mean.to(dtype=self.dtype).to(mean).view(1, -1, 1, 1, 1)
+            latents_std = self.latents_std.to(dtype=self.dtype).to(mean).view(1, -1, 1, 1, 1)
             return (mean - latents_mean) / latents_std
 
     def encode_temporal(self, x):
@@ -813,12 +1017,32 @@ class VideoVAE(nn.Module):
                     x = x.to(dtype=self.dtype)
                 means.append(torch.chunk(self.tiled_encode(self._normalize_pixels(x)).float(), 2, dim=1)[0])
             z = torch.cat(means, dim=2)
-            latents_mean = self.latents_mean.to(z).view(1, -1, 1, 1, 1)
-            latents_std = self.latents_std.to(z).view(1, -1, 1, 1, 1)
+            # same fp16 rounding as ``encode_native`` (ComfyUI casts the buffers)
+            latents_mean = self.latents_mean.to(dtype=self.dtype).to(z).view(1, -1, 1, 1, 1)
+            latents_std = self.latents_std.to(dtype=self.dtype).to(z).view(1, -1, 1, 1, 1)
             z = (z - latents_mean) / latents_std
             if self.token_drop > 0:
                 z = z[:, :, :-self.token_drop]
             return z
+
+    def decode_noncausal(self, z, output_buffer=None, on_chunk: Callable[[int, int], None] | None = None):
+        # the whole clip decodes in one pass; blocks of finalized frames stream out as they come off the head
+        if output_buffer is None:
+            output_buffer = torch.empty(self.decode_output_shape(z.shape), dtype=torch.float32, device="cpu")
+        still = z.shape[2] == 1
+        if still:
+            # a lone latent decodes badly here too; the first frame of a full block of copies is as good as
+            # the stock decoder's still path
+            z = z.repeat(1, 1, self.decoder.block, 1, 1)
+        for i in range(z.shape[0]):
+            for f0, part in self.decoder.iter_decode(self.post_quant_conv(z[i:i + 1])):
+                if still:
+                    output_buffer[i:i + 1].copy_(self._finalize_pixels(part[:, :, :1]))
+                    break
+                output_buffer[i:i + 1, :, f0:f0 + part.shape[2]].copy_(self._finalize_pixels(part))
+        if on_chunk is not None:
+            on_chunk(1, 1)
+        return output_buffer
 
     def decode(self, z: torch.Tensor, output_buffer=None, on_chunk=None) -> torch.Tensor:
         # Decoding never needs a graph. Without this, the 36 int8 blocks keep
@@ -829,6 +1053,8 @@ class VideoVAE(nn.Module):
             mean = self.latents_mean.to(z).view(1, -1, 1, 1, 1)
             std = self.latents_std.to(z).view(1, -1, 1, 1, 1)
             z = z * std + mean
+            if self.noncausal:
+                return self.decode_noncausal(z, output_buffer, on_chunk)
             if z.shape[2] == 1:
                 first = slice(self.frame_pre_padding, self.frame_pre_padding + 1)
                 dec = self.tiled_decode(z.repeat(1, 1, self.tokens_chunk_size, 1, 1), first)
@@ -846,14 +1072,17 @@ def load_video_vae(
     index,
     dtype: torch.dtype = torch.float16,
     device: str | torch.device = "cuda",
+    key_map: Callable[[str], str] | None = None,
 ) -> dict[str, Any]:
     """Fill ``model`` from a stock-H3 video VAE checkpoint (decoder + causal encoder).
 
     Tensors land on ``device`` in the dtype the forward wants; the caller owns
     the GPU move (``to_compute`` / ``encoder_to_compute``) and the host
-    bookkeeping (``capture_host``).
+    bookkeeping (``capture_host``). ``key_map`` renames on-disk keys before they
+    are resolved against the module tree (the Sol variant names its decoder
+    blocks ``decoder.blocks.``).
     """
-    from safetensors import safe_open
+    from .checkpoint import CheckpointReader
 
     from .weights import assign_param as _assign
     from .weights import get_module as _get_module
@@ -862,15 +1091,16 @@ def load_video_vae(
     path = Path(path)
     device = torch.device(device)
     stats = {"tensors": 0, "int8_modules": 0, "skipped": 0}
-    with safe_open(str(path), framework="pt", device="cpu") as fh:
-        for key, info in index.tensors.items():
-            if key.endswith(".comfy_quant") or key == "decoder.mask_token":
+    with CheckpointReader(path) as reader:
+        for raw_key, info in index.tensors.items():
+            key = key_map(raw_key) if key_map is not None else raw_key
+            if raw_key.endswith(".comfy_quant") or raw_key == "decoder.mask_token":
                 continue
             if not (key.startswith(("decoder.", "post_quant_conv.", "encoder.", "quant_conv."))
                     or key.startswith("latents_")):
                 stats["skipped"] += 1
                 continue
-            if key.endswith(".weight_scale"):
+            if raw_key.endswith(".weight_scale"):
                 continue
             base, _, param = key.rpartition(".")
             owner = _get_module(model, base) if base else model
@@ -884,20 +1114,38 @@ def load_video_vae(
                 # bare Parameter, so assign the tensor itself.
                 if param != "weight":
                     raise ValueError(f"unexpected tensor path {key}")
-                owner.data = _materialize(fh.get_tensor(key), device, target)
+                owner.data = _materialize(reader.tensor(raw_key), device, target)
                 stats["tensors"] += 1
                 continue
             if param == "weight" and info.quant is not None:
-                weight = _materialize(fh.get_tensor(key), device, torch.int8)
-                scale_key = f"{base}.weight_scale"
+                weight = _materialize(reader.tensor(raw_key), device, torch.int8)
+                scale_key = f"{raw_key.rpartition('.')[0]}.weight_scale"
                 if scale_key not in index.tensors:
-                    raise ValueError(f"int8 tensor without weight_scale: {key}")
-                scale = _materialize(fh.get_tensor(scale_key), device, torch.float32)
+                    raise ValueError(f"int8 tensor without weight_scale: {raw_key}")
+                scale = _materialize(reader.tensor(scale_key), device, torch.float32)
                 owner.load_int8(weight, scale, info.quant)
                 stats["int8_modules"] += 1
                 stats["tensors"] += 1
                 continue
-            value = _materialize(fh.get_tensor(key), device, target)
+            value = _materialize(reader.tensor(raw_key), device, target)
             _assign(owner, param, value)
             stats["tensors"] += 1
     return stats
+
+
+def load_sol_vae(
+    model: VideoVAE,
+    path: str | Path,
+    index,
+    dtype: torch.dtype = torch.float16,
+    device: str | torch.device = "cuda",
+) -> dict[str, Any]:
+    """Fill a whole-clip ``VideoVAE(noncausal=True)`` from ``minimax_h3_sol_vae_int8_convrot``.
+
+    The Sol decoder is not the stock ViT decoder with 24 layers: it is
+    ``NonCausalViT3DDecoder`` (local 16x16 spatial windows over 5-latent
+    temporal blocks, 5 global rows per block, whole clip in one pass), whose
+    blocks live under ``decoder.blocks.`` — exactly the on-disk prefix, so no
+    key mapping is needed.
+    """
+    return load_video_vae(model, path, index, dtype=dtype, device=device)

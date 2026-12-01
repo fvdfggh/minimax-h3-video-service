@@ -6,10 +6,10 @@ them into one uint8 buffer and encodes the result once (``concat_chunks_lazy``
 in ``director/segment_continuity.py``).  That is the path here too.
 
 Knob values are the director's ``continuity_knobs`` verbatim.  Most of them are
-pinned to zero, so the active path is the low-frequency opening grade plus the
-additive opening luma (``concat_continuous_chunks``: every continuity join is
-graded, there is no hard-cut skip); the hold/pop and micro-bridge steps are
-ported anyway so turning a knob on behaves exactly like the director.
+pinned to zero, so the active path is the low-frequency opening grade; a join
+whose seam MAD clears ``CONTINUITY_HARD_CUT_MAD`` is a shot change and skips
+every cross-shot pull (director r360-h2).  The hold/pop and micro-bridge steps
+are ported anyway so turning a knob on behaves exactly like the director.
 
 Frame layout differs: the director works on ``[T, H, W, C]``, this package on
 ``[T, C, H, W]``.  The maths is per frame / per pixel, so only the indexing
@@ -34,9 +34,7 @@ CONTINUITY_SEAM_SOFTEN_FRAMES = 0
 CONTINUITY_TAIL_LUMA_BLEND = 0
 CONTINUITY_OPENING_EXPOSURE_SMOOTH = 0
 CONTINUITY_OPENING_LUMA_BLEND = 0
-CONTINUITY_OPENING_EXPOSURE_SPIKE = 0.008
 CONTINUITY_SEAM_ADD_LUMA_FRAMES = 12
-CONTINUITY_SEAM_ADD_LUMA_MAX = 0.10
 CONTINUITY_EXPORT_GRADE_FRAMES = 12
 CONTINUITY_EXPORT_GRADE_WEIGHT = 0.70
 CONTINUITY_EXPORT_GRADE_BLUR = 64
@@ -65,6 +63,10 @@ CONTINUITY_SPIKE_WEIGHT = 0.0
 CONTINUITY_SPIKE_LAND_WEIGHT = 0.0
 CONTINUITY_SPIKE_SCAN = 5
 CONTINUITY_HOLD_POP_ON_TAIL = False
+
+# 换镜头判定：接缝 MAD 超阈值 ⇒ 跨镜头拉拽跳过（director r360-h2）
+CONTINUITY_HARD_CUT_MAD = 12.0
+CONTINUITY_GRADE_ON_HARD_CUT = False
 
 # audio seam handling (director/audio_export.py)
 DEFAULT_SEAM_MS = 4.0
@@ -133,6 +135,21 @@ def seam_cut_mad(left: torch.Tensor, body: torch.Tensor) -> float:
     if left is None or body is None or int(left.shape[0]) < 1 or int(body.shape[0]) < 1:
         return 0.0
     return _frame_mad(left[-1], body[0])
+
+
+def seam_is_hard_cut(left: torch.Tensor, body: torch.Tensor) -> tuple[bool, float]:
+    """Whether the join is a shot change, and its seam MAD.
+
+    Grading a *different* shot's opening toward the previous shot's tail puts
+    the old picture's low frequencies on the new shot's first frames — the
+    measured "ghost frame" is ``0.5*prev_tail + 0.5*body_head``.  A shot change
+    should be a clean cut, so every cross-shot pull is skipped above the
+    threshold (director r360-h2).
+    """
+    mad = seam_cut_mad(left, body)
+    if float(CONTINUITY_HARD_CUT_MAD) <= 0:
+        return False, mad
+    return mad > float(CONTINUITY_HARD_CUT_MAD), mad
 
 
 def _grade_device() -> torch.device:
@@ -277,54 +294,32 @@ def _soften_body0_toward_prev(body: torch.Tensor, guide: torch.Tensor, *,
     return out
 
 
-_LUMA_COEFFS = torch.tensor([0.299, 0.587, 0.114]).view(3, 1, 1)
+def seam_grade_u8_transport() -> bool:
+    """Whether the GPU grade hauls pixels across PCIe as uint8 (default on)."""
+    raw = str(os.environ.get("H3MG_SEAM_GRADE_U8", "") or "").strip().lower()
+    if not raw:
+        return True
+    return raw not in {"0", "off", "false", "no", "none", "disable", "disabled",
+                       "关", "关掉"}
 
 
-def _y_mean(frame: torch.Tensor) -> float:
-    return float((frames_as(frame[:3], torch.float32) * _LUMA_COEFFS).sum(dim=0).mean().item())
+def grade_opening_u8_transport(body: torch.Tensor, guide: torch.Tensor, *args,
+                               **kwargs) -> torch.Tensor:
+    """:func:`match_export_opening_grade` through a uint8 PCIe round trip.
 
-
-def _additive_opening_luma(body: torch.Tensor, guide: torch.Tensor, *,
-                           blend_frames: int = CONTINUITY_SEAM_ADD_LUMA_FRAMES,
-                           max_delta: float = CONTINUITY_SEAM_ADD_LUMA_MAX
-                           ) -> torch.Tensor:
-    """Ease mean luma from ``guide[-1]`` to ``body[n]`` with one RGB delta.
-
-    Director ``_additive_opening_luma``: an additive shift keeps local contrast
-    (unlike a gain), and it fires when the seam disagrees *or* the opening pops.
+    The grade is the only step that touches the GPU; the merge's destination is
+    a uint8 buffer either way, so both paths land on the same ``round(x*255)``
+    grid and the difference is bounded by 1 LSB (director r360-cq).
     """
-    if (body is None or guide is None or int(body.shape[0]) < 3
-            or int(guide.shape[0]) <= 0 or int(blend_frames) < 2 or max_delta <= 0):
+    if body is None or body.dtype == torch.uint8 or not seam_grade_u8_transport():
+        return match_export_opening_grade(body, guide, *args, **kwargs)
+    body_u8 = frames_as(body, torch.uint8)
+    guide_u8 = (guide if guide is None or guide.dtype == torch.uint8
+                else frames_as(guide, torch.uint8))
+    graded = match_export_opening_grade(body_u8, guide_u8, *args, **kwargs)
+    if graded is None:
         return body
-    n = min(int(blend_frames), int(body.shape[0]) - 1)
-    if n < 2:
-        return body
-    last = guide[-1]
-    if tuple(last.shape[-2:]) != tuple(body.shape[-2:]):
-        last = _fit_canvas(last, int(body.shape[-2]), int(body.shape[-1]))
-    y_start = _y_mean(last)
-    y0 = _y_mean(body[0])
-    y1 = _y_mean(body[min(1, n)])
-    y2 = _y_mean(body[min(2, n)])
-    y_end = _y_mean(body[n])
-    seam_gap = abs(y0 - y_start)
-    open_spike = abs(y1 - y0) + abs(y2 - y1)
-    spike = float(CONTINUITY_OPENING_EXPOSURE_SPIKE)
-    if seam_gap < spike and open_spike < spike and abs(y_end - y_start) < spike:
-        return body
-    out = body.clone()
-    for i in range(n):
-        t = float(i) / float(n)
-        target = y_start * (1.0 - t) + y_end * t
-        cur = _y_mean(out[i])
-        delta = max(-float(max_delta), min(float(max_delta), target - cur))
-        if abs(delta) < 1e-5:
-            continue
-        out[i] = frames_as((frames_as(out[i], torch.float32) + delta).clamp(0.0, 1.0),
-                           body.dtype)
-    log.info("seam additive opening luma %df (gap=%.3f spike=%.3f %.3f->%.3f cap +-%.3f)",
-             n, seam_gap, open_spike, y_start, y_end, max_delta)
-    return out
+    return frames_as(graded, body.dtype)
 
 
 def _unfreeze_held_tail(left: torch.Tensor, *,
@@ -543,12 +538,10 @@ def seam_window() -> int:
 
 
 def pipeline(left: torch.Tensor, body: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """One join's whole seam treatment.
+    """One join's whole seam treatment (director ``_seam_pipeline``).
 
-    The director's per-export ``match_export_opening_grade`` (executor_core)
-    followed by ``concat_continuous_chunks``'s ease / additive-luma / bridge
-    steps.  ``left`` is the previous clip's tail window, ``body`` the incoming
-    head window, both uint8 ``[T, C, H, W]``.  Returns the (possibly rewritten)
+    ``left`` is the previous clip's tail window, ``body`` the incoming head
+    window, both uint8 ``[T, C, H, W]``.  Returns the (possibly rewritten)
     windows; only the first ``seam_window()`` frames of each matter.
     """
     left = _unfreeze_held_tail(left)
@@ -557,13 +550,17 @@ def pipeline(left: torch.Tensor, body: torch.Tensor) -> tuple[torch.Tensor, torc
     body = _break_hold_pop_window(body, from_end=False)
     if float(CONTINUITY_SPIKE_WEIGHT) > 0:
         body = _ease_opening_spikes(body)
-    # director order: the export opening grade runs before the join, then the
-    # concat's own unilateral ease and additive luma; no hard-cut skip
-    # (``concat_continuous_chunks`` grades every continuity join)
-    log.info("seam join MAD=%.1f (cutMAD diagnostic)", seam_cut_mad(left, body))
-    body = match_export_opening_grade(body, left)
-    body = _soften_body0_toward_prev(body, left)
-    body = _additive_opening_luma(body, left)
+    hard_cut, mad = seam_is_hard_cut(left, body)
+    if hard_cut and not CONTINUITY_GRADE_ON_HARD_CUT:
+        # warning, not info: the run's logger sits at WARNING, and "this join
+        # was deliberately not graded" has to be visible in the log
+        log.warning(
+            "段间接缝 MAD=%.1f > 硬切阈值 %.1f ⇒ 判为换镜头，跳过跨镜头拉拽"
+            "（低频影调/body0）", mad, float(CONTINUITY_HARD_CUT_MAD),
+        )
+    else:
+        body = _soften_body0_toward_prev(body, left)
+        body = grade_opening_u8_transport(body, left)
     return _micro_seam_bridge(left, body)
 
 

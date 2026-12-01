@@ -23,11 +23,14 @@ from .config import ServiceConfig
 from .continuity import (
     DEFAULT_CONTEXT_FRAMES,
     DEFAULT_X0_LAG,
+    X0_LAG_FINAL,
+    normalize_x0_lag,
     resolve_continuity_mode,
     snap_context_frames,
 )
 from .jobs import JobManager
-from .models.runtime import clear_material_cache
+from .models.runtime import clear_material_cache, dit_derived
+from .models.specs import CHECKPOINT_SPECS
 from .models.upscaler import (
     MODE_MEGAPIXELS,
     MODE_P,
@@ -37,8 +40,16 @@ from .models.upscaler import (
 )
 from .pipelines import PIPELINES
 from .pipelines.inventory import dependencies, scan_models
-from .pipelines.series import MAX_SEGMENTS, segment_geometry
-from .sampling import normalize_sampler, normalize_scheduler
+from .pipelines.series import segment_geometry
+from .sampling import (
+    DEFAULT_SAMPLER,
+    DEFAULT_SCHEDULER,
+    SAMPLER_NAMES,
+    SCHEDULER_NAMES,
+    fewstep_sigmas,
+    normalize_sampler,
+    normalize_scheduler,
+)
 from .store import TERMINAL, JobStore
 from .util import monotonic, safe_filename, safe_subfolder, utcnow, valid_job_id, within
 
@@ -105,11 +116,96 @@ def _comfy_modules_loaded() -> list[str]:
     return sorted(loaded)
 
 
+_CUDA_INVENTORY: dict[int, dict[str, Any]] | None = None
+
+
+def _cuda_inventory() -> dict[int, dict[str, Any]]:
+    """本机每张可见 CUDA 卡的序号 / 名字 / 显存（进程内只探测一次）。
+
+    ``/v1/health`` 要告诉剧本台「这台机器插了哪几张卡、服务只用了其中几张」。
+    以前只回设备串（``cuda:0``），前端只能拿本机 nvidia-smi 的名字去凑 ——
+    多机部署时那是另一台机器的名字。名字由服务自己在目标机上取。
+    """
+    global _CUDA_INVENTORY
+    if _CUDA_INVENTORY is not None:
+        return _CUDA_INVENTORY
+    info: dict[int, dict[str, Any]] = {}
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            for i in range(torch.cuda.device_count()):
+                props = torch.cuda.get_device_properties(i)
+                info[i] = {"index": i, "name": str(props.name), "vramTotal": int(props.total_memory)}
+    except Exception:  # noqa: BLE001 - 探显卡失败不能让健康检查 500
+        info = {}
+    _CUDA_INVENTORY = info
+    return info
+
+
+def _device_index(device: str) -> int | None:
+    """``cuda:2`` → 2；``cuda`` → 0；``cpu`` → None。"""
+    text = str(device or "").strip().lower()
+    if not text.startswith("cuda"):
+        return None
+    tail = text.partition(":")[2]
+    if not tail:
+        return 0
+    try:
+        return int(tail)
+    except ValueError:
+        return None
+
+
+def _gpu_free(index: int | None) -> int | None:
+    """这张卡此刻还剩多少显存（字节）；读不到返回 ``None``。
+
+    ``vramTotal`` 是装机的固定值（``_cuda_inventory`` 缓存一次）；空闲显存
+    随任务起伏，必须每次现读。剧本台的「谁空着」读的是这里，不是剧本台
+    后端那台机器的 nvidia-smi —— 多机部署时那是另一台。
+    """
+    if index is None:
+        return None
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            free, _total = torch.cuda.mem_get_info(index)
+            return int(free)
+    except Exception:  # noqa: BLE001 - 探显存失败不能让健康检查 500
+        return None
+    return None
+
+
+def _gpu_rows(devices: tuple[str, ...], replicas: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """每个副本一行：副本号（= pipeline_cards 里的号）、物理卡号、名字、显存。"""
+    inventory = _cuda_inventory()
+    rows: list[dict[str, Any]] = []
+    for i, device in enumerate(devices):
+        index = _device_index(device)
+        meta = inventory.get(index) if index is not None else None
+        row = replicas[i] if i < len(replicas) else {}
+        rows.append(
+            {
+                "replica": i,
+                "device": device,
+                "index": index,
+                "name": (meta or {}).get("name") or device,
+                "vramTotal": int((meta or {}).get("vramTotal") or 0),
+                "vramFree": _gpu_free(index),
+                "loaded": bool(row.get("models_loaded")),
+                "current": row.get("current"),
+            }
+        )
+    return rows
+
+
 async def health(request: web.Request) -> web.Response:
     config = _config(request)
     manager = _manager(request)
     counts = _store(request).counts()
     replicas = manager.replica_status()
+    devices = list(config.replica_devices)
     return _json(
         {
             "ok": True,
@@ -127,7 +223,14 @@ async def health(request: web.Request) -> web.Response:
                 "models": str(config.models_dir),
             },
             "device": config.device,
-            "devices": list(config.replica_devices),
+            "devices": devices,
+            # 副本明细（UI 的选卡勾选 = replica 号，显示物理卡号 + 卡名）
+            "gpus": _gpu_rows(tuple(devices), replicas),
+            # 这台机器上全部可见 CUDA 卡；比 gpus 多 = 有卡没被服务用上
+            "cuda_devices": [
+                {**meta, "vramFree": _gpu_free(meta.get("index"))}
+                for _, meta in sorted(_cuda_inventory().items())
+            ],
             "dtype": config.dtype,
             "models_loaded": any(row["models_loaded"] for row in replicas),
             "comfy_modules_loaded": _comfy_modules_loaded(),
@@ -144,14 +247,17 @@ async def index(request: web.Request) -> web.Response:
                 "GET /v1/health",
                 "POST /upload/image (multipart image/file -> {name, subfolder, type: input})",
                 "POST /v1/generations {prompt, width?, height?, num_frames?, steps?, seed?,"
-                " guidance?, sampler?, scheduler?,"
+                " guidance?, sampler?, scheduler?, model?: unet file name|ref2va|fl2va,"
                 " upscale?: {mode: megapixels|p|'scale by multiplier'|'target dimensions',"
                 " megapixels?, p?, scale?, width?, height?, align?},"
                 " second_stage?: off|pair|direct, second?: {steps?, seed?, sigmas?,"
-                " shift_video?, shift_audio?, sampler?, model?},"
+                " shift_video?, shift_audio?, sampler?,"
+                " model?: same|unet file name|ref2va|fl2va,"
+                " loras?, attention_backend?},"
                 " second_seed?/second_sigmas?/second_sampler?/second_run_model?,"
                 " loras?: [name|{name, strength}], run_model?,"
                 " attention_backend?: existing|comfy_kitchen_int8|sol_sm75_all_int8,"
+                " vae?: sol|video (pixel decoder, default sol), "
                 " upscale_megapixels? (legacy scalar),"
                 " keyframes?: [{image|video|audio|text, frame_index?, noise_aug?, fit?}],"
                 " references?: [{image}],"
@@ -159,11 +265,12 @@ async def index(request: web.Request) -> web.Response:
                 " pass1?: {steps?, sigmas?, seed?, shift_video?, shift_audio?,"
                 " sampler?, scheduler?},"
                 " pass2?: {sigmas?|steps?, seed?, shift_video?, shift_audio?},"
-                " ref_image_size? (= match|max|long-edge px), ref_max_size? (alias)}",
+                " ref_image_size? (= match|max), ref_max_size? (alias)}",
                 "POST /v1/generations {kind: series, segments: [{prompt, seed?, keyframes?, references?}],"
                 " references?, ref_image_size?, upscale?, second_stage?: off|pair|direct,"
                 " continuity?: {...}, indices?: [0-based selection, the"
                 " director's runSelectEnabled+runSelection],"
+                " vae?: sol|video (pixel decoder, default sol), "
                 " pipeline_cards?: '关闭' or [replica indices], pipeline_split?: 'auto'}",
                 "POST /v1/generations {kind: probe|mapping}",
                 "GET /v1/generations",
@@ -202,24 +309,24 @@ GENERATE_DEFAULTS: dict[str, Any] = {
     # legacy scalar for the megapixel mode (0 = single pass); the `upscale`
     # object below is the full four-mode form and wins over nothing else
     "upscale_megapixels": 0.0,
-    # reference-image canvas fit: "match" = downscale into the canvas budget,
-    # "max" = cap the short edge at 2048 px, a number = cap the long edge (the
-    # director's ``ref_max_size``)
+    # reference-image canvas fit, the director's two stills modes: "match" =
+    # downscale into the canvas budget, "max" = cap the short edge at 2048 px
     "ref_image_size": "match",
 }
 
 #: Second-pass knobs the director exposes (``second_seed`` / ``second_sigmas``
 #: / ``second_sampler`` / ``second_run_model`` plus the ``second`` object).
 SECOND_FIELDS = {"steps", "seed", "shift_video", "shift_audio", "sigmas",
-                 "sampler", "model"}
+                 "sampler", "model", "loras", "attention_backend"}
 SECOND_STAGES = ("off", "pair", "direct")
 SECOND_STAGE_ALIASES = {"only_first": "off", "first": "off",
                         "first_and_second": "pair", "both": "pair",
                         "only_second": "direct", "second_only": "direct"}
 #: Follow values for ``second_sampler`` (the director's SECOND_SAMPLER_FOLLOW).
 SECOND_SAMPLER_FOLLOW = ("", "跟随一采")
-#: The director's "use the same DiT as pass 1" choices (``RUN_MODEL_CHOICES[0]``).
-#: Its backup slots need a second checkpoint, which this build does not load.
+#: The director's "use the same model as pass 1" choices (``RUN_MODEL_CHOICES[0]``).
+#: The two passes now carry independent model configs (checkpoint / LoRAs /
+#: attention backend), so ``second.model`` also takes a concrete checkpoint.
 SECOND_MODEL_SAME = ("", "same", "model", "主模型", "主模型 (model)")
 #: The director's model-branch widget. Only the main branch exists here: the
 #: checkpoint is picked with ``model``, so the backup branches are rejected
@@ -237,6 +344,16 @@ ATTENTION_BACKENDS = {"": "", "existing": "existing",
                       "sol": "sol_sm75_all_int8",
                       "sol_sm75_all_int8": "sol_sm75_all_int8"}
 
+#: Pixel decoders: the stock 36-block video VAE and the 24-block Sol variant.
+#: Both map the same normalized latents, so the choice only affects decode.
+VAE_CHOICES = {"video": "video", "video_vae": "video",
+               "sol": "sol", "sol_vae": "sol"}
+
+#: Text-encoder backends a request may name, independent of how the service was
+#: launched. ``native`` is the shipped Qwen3-VL tower; ``pk`` is the optional
+#: Qwen3.5 donor + Plato's Key projection (needs the donor / key files on disk).
+TE_BACKENDS = {"native": "native", "pk": "pk"}
+
 UPSCALE_FIELDS = {"mode", "megapixels", "p", "scale", "width", "height", "align"}
 UPSCALE_MODES = {MODE_MEGAPIXELS, MODE_P, MODE_SCALE, MODE_TARGET_DIMENSIONS}
 UPSCALE_MODE_ALIASES = {"scale by multiplier": MODE_SCALE, "multiplier": MODE_SCALE}
@@ -244,7 +361,8 @@ UPSCALE_MODE_ALIASES = {"scale by multiplier": MODE_SCALE, "multiplier": MODE_SC
 GENERATE_FIELDS = {"kind", "prompt", "references", "keyframes", "videos", "audios",
                    "pass1", "pass2", "second", "second_stage", "second_only",
                    "second_seed", "second_sigmas", "second_sampler",
-                   "second_run_model", "run_model", "attention_backend",
+                   "second_run_model", "run_model", "attention_backend", "vae",
+                   "te_backend",
                    "upscale", "loras", "ref_max_size",
                    *GENERATE_DEFAULTS}
 
@@ -256,7 +374,7 @@ SERIES_FIELDS = {
     "references", "videos", "audios", "pass1", "pass2", "second",
     "second_stage", "second_only", "second_seed", "second_sigmas",
     "second_sampler", "second_run_model", "run_model", "attention_backend",
-    "loras", "scope", "indices", "pipeline_cards", "pipeline_split",
+    "vae", "te_backend", "loras", "scope", "indices", "pipeline_cards", "pipeline_split",
 }
 SEGMENT_FIELDS = {"prompt", "seed", "num_frames", "continuity", "keyframes",
                   "references", "videos", "audios"}
@@ -283,13 +401,54 @@ def _number(data: dict[str, Any], name: str, cast: type, low: float, high: float
     return value
 
 
-def _render_params(data: dict[str, Any]) -> dict[str, Any]:
+_DIT_KEY_TO_SHORT = {"dit_ref2va": "ref2va", "dit_fl2va": "fl2va", "dit_hybrid": "hybrid"}
+_DIT_SHORT_KINDS = frozenset(_DIT_KEY_TO_SHORT.values())
+
+
+def _model_kind(value: Any, config: ServiceConfig) -> str | None:
+    """``model`` → a canonical selector the runtime can load, else None.
+
+    Accepts the short kinds (``ref2va`` / ``fl2va`` / ``hybrid``), the spec keys
+    (``dit_ref2va`` …), any DiT filename listed in ``CHECKPOINT_SPECS``, or **any**
+    ``.safetensors`` actually present in ``<models>/unet``. Bare filenames resolve
+    to their file so the剧本台's dropdown (the directory listing) round-trips: what
+    ``/v1/models`` reports is exactly what ``model`` accepts. A file that is not on
+    disk is still refused here -- selecting the wrong checkpoint must fail up front.
+    """
+    text = str(value or "").strip()
+    if not text:
+        return None
+    low = text.lower()
+    if low in _DIT_SHORT_KINDS:
+        return low
+    for key, short in _DIT_KEY_TO_SHORT.items():
+        if low == key:
+            return short
+    for spec in CHECKPOINT_SPECS:
+        if spec.kind == "dit" and spec.filename.lower() == low:
+            return _DIT_KEY_TO_SHORT.get(spec.key, spec.filename)
+    unet = (config.models_dir / "unet")
+    try:
+        candidate = (unet / text).resolve()
+        root = unet.resolve()
+    except OSError:
+        return None
+    if candidate.is_file() and candidate.parent == root:
+        return candidate.name
+    return None
+
+
+def _render_params(data: dict[str, Any], config: ServiceConfig) -> dict[str, Any]:
     """Validate the render knobs ``generate`` and ``series`` share."""
     params: dict[str, Any] = {}
 
-    model = data.get("model") or GENERATE_DEFAULTS["model"]
-    if model not in ("ref2va", "fl2va"):
-        raise ValueError("`model` must be 'ref2va' or 'fl2va'")
+    raw_model = data.get("model") or GENERATE_DEFAULTS["model"]
+    model = _model_kind(raw_model, config)
+    if model is None:
+        raise ValueError(
+            f"`model`={str(raw_model)!r} is not a runnable checkpoint; use "
+            "'ref2va' / 'fl2va' / 'hybrid' or a unet file name from "
+            "`/v1/models` capabilities.model_files")
     params["model"] = model
 
     for name, cast, low, high in (
@@ -340,12 +499,14 @@ def _render_params(data: dict[str, Any]) -> dict[str, Any]:
     return params
 
 
-def _ref_image_size(data: dict[str, Any]) -> str | int:
-    """Reference-image fit: ``match`` / ``max`` / a numeric long-edge cap.
+def _ref_image_size(data: dict[str, Any]) -> str:
+    """Reference-image fit: ``match`` / ``max`` — the director's vocabulary.
 
-    The numeric form is the director's ``ref_max_size`` (its widget default is
-    1024); the service's older ``ref_image_size`` field accepts it too so a
-    caller can use either name.
+    Mirrors ``director/plan_types.normalize_ref_image_size``: only ``max``
+    survives, everything else becomes ``match``. The old numeric long-edge cap
+    (and the director's legacy 1024) is folded to ``match`` because the director
+    has no long-edge mode for stills, so keeping it made the same nominal
+    setting produce different reference tensors on the two stacks.
     """
     raw = data.get("ref_image_size")
     alias = data.get("ref_max_size")
@@ -354,23 +515,12 @@ def _ref_image_size(data: dict[str, Any]) -> str | int:
     if alias is not None:
         raw = alias
     if raw is None:
-        raw = GENERATE_DEFAULTS["ref_image_size"]
-    if isinstance(raw, str):
-        text = raw.strip()
-        if text in ("match", "max"):
-            return text
-        try:
-            raw = int(text)
-        except ValueError:
-            raise ValueError(
-                "`ref_image_size` must be 'match', 'max' or a long-edge pixel count"
-            ) from None
-    if isinstance(raw, bool) or not isinstance(raw, int):
-        raise ValueError(
-            "`ref_image_size` must be 'match', 'max' or a long-edge pixel count")
-    if not 32 <= raw <= 8192:
-        raise ValueError("`ref_image_size` long edge must be within [32, 8192]")
-    return raw
+        return GENERATE_DEFAULTS["ref_image_size"]
+    text = str(raw).strip().lower()
+    if text in ("match", "max"):
+        return text
+    log.warning("ref_image_size=%r has no director equivalent; using 'match'", raw)
+    return "match"
 
 
 def _upscale_pixels(spec: dict[str, Any], width: int, height: int) -> tuple[int, int, float]:
@@ -484,16 +634,23 @@ def _sigmas(value: Any, name: str) -> list[float]:
     return values
 
 
-def _second_params(data: dict[str, Any], model: str) -> tuple[dict[str, Any], str, str]:
+def _second_params(
+    data: dict[str, Any], model: str, config: ServiceConfig
+) -> tuple[dict[str, Any], str, dict[str, Any]]:
     """Validate the second-pass block: ``pass2`` (legacy), ``second`` and the
     director's flat aliases ``second_seed`` / ``second_sigmas`` /
     ``second_sampler`` / ``second_run_model``.
 
-    Returns the sampling block, the sampler and the pass-2 model. The sampler
-    may be any KSampler name this service implements; the director's
-    "跟随一采" follow value is left as ``""`` for the pipeline to resolve, and
-    both passes share one DiT bundle, so a different ``second.model`` is
-    rejected instead of silently ignored.
+    Returns the sampling block, the sampler and the pass-2 **model
+    configuration** (``model`` / ``loras`` / ``attention_backend``). The
+    sampler may be any KSampler name this service implements; the director's
+    "跟随一采" follow value is left as ``""`` for the pipeline to resolve.
+    ``second.model`` defaults to pass 1's checkpoint; ``second.loras`` /
+    ``second.attention_backend`` default to pass 1's set (``None`` / ``""``
+    here). A differing checkpoint or LoRA set inside ``pair`` is accepted by
+    ``series`` (it runs as two phases, one weight set at a time) and refused by
+    a single ``generate`` call (see :func:`_pair_weights_differ`). An
+    attention-kernel swap is always a single render.
     """
     merged: dict[str, Any] = {}
     legacy = data.get("pass2")
@@ -506,6 +663,7 @@ def _second_params(data: dict[str, Any], model: str) -> tuple[dict[str, Any], st
             raise ValueError(f"`pass2` has unsupported field(s): {', '.join(extra)}")
         merged.update(legacy)
     raw = data.get("second")
+    explicit: set[str] = set()
     if raw is not None:
         if not isinstance(raw, dict):
             raise ValueError("`second` must be an object")
@@ -513,9 +671,11 @@ def _second_params(data: dict[str, Any], model: str) -> tuple[dict[str, Any], st
         if extra:
             raise ValueError(f"`second` has unsupported field(s): {', '.join(extra)}")
         merged.update(raw)
+        explicit = set(raw)
+    # flat director aliases fill only what the `second` object did not spell out
     for key, name in (("seed", "second_seed"), ("sigmas", "second_sigmas"),
                       ("sampler", "second_sampler"), ("model", "second_run_model")):
-        if data.get(name) is not None:
+        if data.get(name) is not None and key not in explicit:
             merged[key] = data[name]
 
     block: dict[str, Any] = {}
@@ -556,12 +716,48 @@ def _second_params(data: dict[str, Any], model: str) -> tuple[dict[str, Any], st
     if not isinstance(second_model, str):
         raise ValueError("`second.model` must be a string")
     second_model = second_model.strip()
-    if second_model not in SECOND_MODEL_SAME and second_model != model:
-        raise ValueError(
-            f"`second.model`={second_model!r} is not available: both passes share "
-            f"the {model!r} DiT bundle; use 'same' / '主模型 (model)'"
-        )
-    return block, sampler, "same"
+    if second_model in SECOND_MODEL_SAME:
+        second_model = model
+    else:
+        kind = _model_kind(second_model, config)
+        if kind is None:
+            raise ValueError(
+                f"`second.model`={second_model!r} is not available; use 'same' "
+                "(pass 1's checkpoint), 'ref2va' / 'fl2va' / 'hybrid' or a unet "
+                "file name from `/v1/models` capabilities.model_files"
+            )
+        second_model = kind
+
+    second: dict[str, Any] = {"sampler": sampler, "model": second_model}
+    if "loras" in merged:
+        # explicit [] = no LoRA on pass 2, absent = follow pass 1
+        second["loras"] = _loras_param({"loras": merged["loras"]}, config)
+    if merged.get("attention_backend") is not None:
+        second["attention_backend"] = _attention_backend(merged)
+    return block, sampler, second
+
+
+def _pair_weights_differ(params: dict[str, Any], second: dict[str, Any]) -> bool:
+    """Whether pass 2 names a different weight set than pass 1.
+
+    ``second.loras`` absent = follow pass 1; an explicit list (including
+    ``[]``) is a set of its own. Attention-backend swaps are kernel-only and
+    do not count.
+    """
+    if second["model"] != params["model"]:
+        return True
+    if "loras" in second:
+        return second["loras"] != params["loras"]
+    return False
+
+
+_PAIR_WEIGHTS_ONE_SET = (
+    "pass 1 and pass 2 use different weights (checkpoint / LoRA); one generate "
+    "call holds one weight set at a time. Send this as a `series` request -- a "
+    "`pair` series with a different pass-2 set runs as two phases in one "
+    "submission (pass 1 for the whole film, release its weights, then pass 2 "
+    "from the pass-1 slots)."
+)
 
 
 def _second_stage(data: dict[str, Any], upscale: dict[str, Any] | None) -> str:
@@ -632,6 +828,39 @@ def _pass1_params(data: dict[str, Any]) -> dict[str, Any]:
     return block
 
 
+#: H3-Tiny few-step students: the HF card's default is six evaluations
+#: ("4 or more work").
+FEWSTEP_DEFAULT_STEPS = 6
+
+
+def _apply_fewstep_schedule(data: dict[str, Any], params: dict[str, Any],
+                            config: ServiceConfig) -> None:
+    """Put a few-step student on its distilled sigma grid when none was given.
+
+    An explicit ``pass1.sigmas`` always wins. Otherwise the grid is
+    ``shift_video(linspace(1, 0, steps + 1))`` -- the interval the student was
+    trained on -- at the request's step count (six when the request named
+    none). KSampler's ``simple`` table samples the 1000-point schedule instead
+    and lands a ulp off every step's endpoint ``r``.
+    """
+    derived = dit_derived(config, params["model"])
+    if not derived or not derived.get("interval_time_embedding"):
+        return
+    override = dict(params.get("pass1") or {})
+    if override.get("sigmas") is not None:
+        return
+    if override.get("steps") is not None:
+        steps = override["steps"]
+    elif data.get("steps") is not None:
+        steps = params["steps"]
+    else:
+        steps = FEWSTEP_DEFAULT_STEPS
+    shift = override.get("shift_video") or params.get("shift_video") or GENERATE_DEFAULTS["shift_video"]
+    params["steps"] = int(steps)
+    override["sigmas"] = list(fewstep_sigmas(int(steps), float(shift)))
+    params["pass1"] = override
+
+
 def _lora_file(folder: Path, name: str, index: int) -> str:
     """Resolve one LoRA name under ``<models>/loras``; return the full path."""
     raw = Path(name)
@@ -645,6 +874,48 @@ def _lora_file(folder: Path, name: str, index: int) -> str:
         if path.is_file():
             return str(path)
     raise ValueError(f"`loras[{index}]`={name!r} not found under {folder}")
+
+
+def _lora_dit_depth(path: Path, cache_dir: Path | None) -> int | None:
+    """Highest DiT block index a LoRA file names, from its header only."""
+    from .models.tensor_index import read_index
+
+    try:
+        index = read_index(path, cache_dir)
+    except Exception:  # noqa: BLE001 - an unreadable LoRA fails at merge time
+        return None
+    best = None
+    for key in index.tensors:
+        name = key[len("diffusion_model."):] if key.startswith("diffusion_model.") else key
+        if not name.startswith("blocks."):
+            continue
+        part = name.split(".")[1]
+        if part.isdigit():
+            number = int(part)
+            best = number if best is None else max(best, number)
+    return best
+
+
+def _check_lora_fits(model: str, loras: list[tuple[str, float]] | None,
+                     config: ServiceConfig, where: str) -> None:
+    """Refuse, before any weight is loaded, a LoRA deeper than the checkpoint.
+
+    The pruned 42-block students and the 50-block exports share module names,
+    so a 50-block LoRA would look valid and then silently apply nothing to the
+    missing blocks -- or burn a full load/merge before the runtime refuses it.
+    """
+    if not loras:
+        return
+    layers = int((dit_derived(config, model) or {}).get("layers") or 0)
+    if not layers:
+        return
+    for path, _ in loras:
+        depth = _lora_dit_depth(Path(path), config.cache_dir)
+        if depth is not None and depth >= layers:
+            raise ValueError(
+                f"`{where}` LoRA {Path(path).name!r} targets DiT block {depth}, but "
+                f"{Path(model).name} has {layers} blocks (0..{layers - 1}); it was "
+                "trained on a deeper checkpoint and cannot be applied")
 
 
 def _loras_param(data: dict[str, Any], config: ServiceConfig) -> list[tuple[str, float]] | None:
@@ -704,6 +975,63 @@ def _run_model(data: dict[str, Any]) -> str:
     raise ValueError("`run_model` must be '主模型 (model)'")
 
 
+def _video_decoder(data: dict[str, Any]) -> str:
+    """``vae``: which pixel decoder renders the latents (``video`` | ``sol``)."""
+    value = data.get("vae")
+    if value is None:
+        # the 24-block Sol decoder is the house default: same latent space and
+        # ~4x faster than the stock 36-block causal decoder (3.42 s vs 13.97 s
+        # on a 90-frame 480x864 segment, 2026-11-24). It is a *different*
+        # network, so its pixels are NOT bit-identical to stock — measured
+        # 2026-11-30 on real pass-1 latents: ndiff 109.7M/112.0M, max|d|=0.687.
+        # Ask for ``vae="video"`` when pixel parity with a stock-decoder run
+        # is required; otherwise the parity target is comfy's own sol decode.
+        return "sol"
+    if not isinstance(value, str):
+        raise ValueError("`vae` must be a string")
+    text = value.strip().lower()
+    if text not in VAE_CHOICES:
+        raise ValueError(
+            f"`vae`={value!r} is not available in this build; implemented: "
+            + ", ".join(sorted(set(VAE_CHOICES.values()))))
+    return VAE_CHOICES[text]
+
+
+def _pk_available(config: ServiceConfig) -> bool:
+    """Whether this service can serve a ``pk`` text-encoder request."""
+    paths = (getattr(config, "pk_donor", None), getattr(config, "pk_key", None),
+             getattr(config, "pk_donor_tokenizer", None))
+    return all(p is not None and Path(p).exists() for p in paths)
+
+
+def _te_backend(data: dict[str, Any], config: ServiceConfig) -> str:
+    """``te_backend``: which text encoder this request encodes with.
+
+    Job-level (both passes share one encoded context). ``native`` is the shipped
+    Qwen3-VL tower, ``pk`` the optional Qwen3.5 donor + Plato's Key. ``None``
+    (or ``""``) follows the service default (``--te-backend``). Either choice is
+    allowed regardless of how the service was launched, but ``pk`` is refused
+    when the donor / key files are not on this service's disk.
+    """
+    default = (getattr(config, "te_backend", "native") or "native").lower()
+    value = data.get("te_backend")
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return default
+    if not isinstance(value, str):
+        raise ValueError("`te_backend` must be a string")
+    text = value.strip().lower()
+    if text not in TE_BACKENDS:
+        raise ValueError(
+            f"`te_backend`={value!r} is not available; implemented: native, pk")
+    backend = TE_BACKENDS[text]
+    if backend == "pk" and not _pk_available(config):
+        raise ValueError(
+            "`te_backend`='pk' needs the Qwen3.5 donor / Plato's Key files on "
+            "this service; they are missing (launch it with --te-backend pk or "
+            "point --pk-donor / --pk-key / --pk-donor-tokenizer at them)")
+    return backend
+
+
 def _attention_backend(data: dict[str, Any]) -> str:
     """The Star7 加速类型 widget, restricted to the kernels actually shipped."""
     value = data.get("attention_backend")
@@ -730,7 +1058,6 @@ def _material_params(
     *,
     config: ServiceConfig,
     prompt: str,
-    model: str,
 ) -> tuple[str, dict[str, Any], int]:
     """Resolve every reference material and rewrite the prompt's ``<Picture N>`` tags.
 
@@ -744,11 +1071,6 @@ def _material_params(
     videos = materials.parse_specs(raw_videos, config.upload_dir, kind="reference_video")
     audios = materials.parse_specs(raw_audios, config.upload_dir, kind="reference_audio")
     dropped = 0
-    if references or videos or audios:
-        if model != "ref2va":
-            raise ValueError(
-                "reference materials need `model: ref2va` "
-                "(the fl2va checkpoint is first/last-frame only)")
     for label, rows, limit in (
         ("references", references, MAX_REFERENCE_IMAGES),
         ("videos", videos, MAX_REFERENCE_VIDEOS),
@@ -782,20 +1104,27 @@ def _validate_generate(data: dict[str, Any], config: ServiceConfig) -> dict[str,
             " per-pass parameters (`pass1` / `pass2`) and LoRAs are the accepted extras"
         )
 
-    params = {"prompt": prompt, **_render_params(data)}
+    params = {"prompt": prompt, **_render_params(data, config)}
     params["loras"] = _loras_param(data, config)
+    _check_lora_fits(params["model"], params["loras"], config, "loras")
     params["run_model"] = _run_model(data)
     params["attention_backend"] = _attention_backend(data)
+    params["vae"] = _video_decoder(data)
+    params["te_backend"] = _te_backend(data, config)
     params["pass1"] = _pass1_params(data)
-    pass2, sampler, second_model = _second_params(data, params["model"])
+    _apply_fewstep_schedule(data, params, config)
+    pass2, _sampler, second = _second_params(data, params["model"], config)
     params["pass2"] = pass2
     params["second_stage"] = _second_stage(data, params["upscale"])
-    params["second"] = {"sampler": sampler, "model": second_model}
+    if params["second_stage"] == "pair" and _pair_weights_differ(params, second):
+        raise ValueError(_PAIR_WEIGHTS_ONE_SET)
+    params["second"] = second
+    _check_lora_fits(second["model"], second.get("loras"), config, "second.loras")
 
     prompt, resolved, dropped = _material_params(
         data.get("keyframes"), data.get("references"),
         data.get("videos"), data.get("audios"),
-        config=config, prompt=prompt, model=params["model"],
+        config=config, prompt=prompt,
     )
     params["prompt"] = prompt
     params.update(resolved)
@@ -917,15 +1246,17 @@ def _validate_series(data: dict[str, Any], config: ServiceConfig) -> dict[str, A
     segments = data.get("segments")
     if not isinstance(segments, list) or not segments:
         raise ValueError("`segments` must be a non-empty list of {prompt, keyframes?, references?} objects")
-    if len(segments) > MAX_SEGMENTS:
-        raise ValueError(f"`segments` is limited to {MAX_SEGMENTS} entries")
 
-    params = _render_params(data)
+    params = _render_params(data, config)
     params["loras"] = _loras_param(data, config)
+    _check_lora_fits(params["model"], params["loras"], config, "loras")
     params["run_model"] = _run_model(data)
     params["attention_backend"] = _attention_backend(data)
+    params["vae"] = _video_decoder(data)
+    params["te_backend"] = _te_backend(data, config)
     params["pass1"] = _pass1_params(data)
-    pass2, sampler, second_model = _second_params(data, params["model"])
+    _apply_fewstep_schedule(data, params, config)
+    pass2, _sampler, second = _second_params(data, params["model"], config)
     params["pass2"] = pass2
     params["second_stage"] = _second_stage(data, params["upscale"])
     if params["second_stage"] == "direct" and config.cache_max_bytes <= 0:
@@ -935,7 +1266,17 @@ def _validate_series(data: dict[str, Any], config: ServiceConfig) -> dict[str, A
             "`second_stage`='direct' (仅二采) reads the pass-1 latents from the "
             "on-disk segment cache; this service runs with caching disabled"
         )
-    params["second"] = {"sampler": sampler, "model": second_model}
+    if (params["second_stage"] == "pair" and _pair_weights_differ(params, second)
+            and config.cache_max_bytes <= 0):
+        # a differing pass-2 weight set makes the pair run two phases: the
+        # pass-1 latents are staged in the on-disk slot cache for phase 2
+        raise ValueError(
+            "`second_stage`='pair' with a different pass-2 checkpoint / LoRA "
+            "runs as two phases (pass 1, then pass 2 from the pass-1 slots in "
+            "the on-disk cache); this service runs with caching disabled"
+        )
+    params["second"] = second
+    _check_lora_fits(second["model"], second.get("loras"), config, "second.loras")
 
     # reference materials are usually shared by the whole series; a segment may
     # override them with its own set
@@ -971,7 +1312,7 @@ def _validate_series(data: dict[str, Any], config: ServiceConfig) -> dict[str, A
         seg_audios = row.get("audios") if row.get("audios") is not None else shared_audios
         prompt, resolved, dropped = _material_params(
             row.get("keyframes"), seg_refs, seg_videos, seg_audios,
-            config=config, prompt=prompt, model=params["model"],
+            config=config, prompt=prompt,
         )
         clean.append({"prompt": prompt, "seed": seed,
                       "num_frames": num_frames, "continuity": seg_continuity,
@@ -1055,9 +1396,19 @@ def _validate_series(data: dict[str, Any], config: ServiceConfig) -> dict[str, A
 
     if "x0_lag" in raw:
         lag = raw["x0_lag"]
-        if isinstance(lag, bool) or not isinstance(lag, int) or not 0 <= lag <= 32:
-            raise ValueError("`continuity.x0_lag` must be an integer in [0, 32]")
-        continuity["x0_lag"] = lag
+        # director ``x0_lag()``: ``成品|final|-1`` waits for the upstream's
+        # finished x0 (serial, bitwise single-card); 0 is rejected to 1 because
+        # the downstream would start with no upstream x0 at all.
+        if isinstance(lag, bool) or not isinstance(lag, (int, str)):
+            raise ValueError(
+                "`continuity.x0_lag` must be an integer or one of "
+                "auto|final|full|step|done|成品|-1")
+        resolved = normalize_x0_lag(lag)
+        if resolved != X0_LAG_FINAL and not 1 <= resolved <= 32:
+            raise ValueError(
+                "`continuity.x0_lag` must be 1..32 or one of "
+                "auto|final|full|step|done|成品|-1")
+        continuity["x0_lag"] = resolved
 
     params["continuity"] = continuity
 
@@ -1379,6 +1730,72 @@ async def clear_cache(request: web.Request) -> web.Response:
     return _json({"ok": True, "cleared": {"disk": disk, "material_latents": latents}})
 
 
+def _model_files(scan: dict[str, Any]) -> list[str]:
+    """Every DiT file found under ``<models>/unet``, by bare file name.
+
+    Not a whitelist: the whole directory is reported (``scan_models`` -> ``unet``)
+    so the剧本台 dropdown mirrors what is actually on this service's disk. The
+    value it writes back is the file name and ``model`` accepts that name
+    directly (``_model_kind``). Per-file runnability (``ok`` / ``issues``) rides
+    along in ``scan["unet"]`` -- a different-architecture file is listed with its
+    reason rather than dropped.
+    """
+    return [str(entry.get("name")).strip() for entry in (scan.get("unet") or [])
+            if str(entry.get("name") or "").strip()]
+
+
+def _te_backend_choices(config: ServiceConfig) -> list[str]:
+    """Backends this service can honour: ``native`` always, ``pk`` when its files exist."""
+    out = ["native"]
+    if _pk_available(config):
+        out.append("pk")
+    default = (getattr(config, "te_backend", "native") or "native").lower()
+    if default not in out:
+        out.insert(0, default)
+    return out
+
+
+def _capabilities(scan: dict[str, Any], config: ServiceConfig) -> dict[str, Any]:
+    """Everything the剧本台 needs to build its run knobs from *this* service.
+
+    The panel no longer guesses: model files, LoRAs, Star7 backends, sampler /
+    scheduler / vae / upscale enums and the default limits are all reported by
+    whichever service the run is aimed at.
+    """
+    dialogs = {
+        # ``existing`` = plain SDPA; empty string is not a real choice
+        "attention_backends": sorted({value for value in ATTENTION_BACKENDS.values() if value}),
+        "vae": sorted(set(VAE_CHOICES.values())),
+        "te_backends": _te_backend_choices(config),
+        "model_files": _model_files(scan),
+        "samplers": list(SAMPLER_NAMES),
+        "schedulers": list(SCHEDULER_NAMES),
+        "upscale_modes": sorted(UPSCALE_MODES),
+    }
+    defaults = {
+        "model": GENERATE_DEFAULTS["model"],
+        "vae": "sol",
+        "te_backend": (getattr(config, "te_backend", "native") or "native").lower(),
+        "sampler": DEFAULT_SAMPLER,
+        "scheduler": DEFAULT_SCHEDULER,
+        "attention_backend": "sol_sm75_all_int8",
+        "steps": GENERATE_DEFAULTS["steps"],
+        "guidance": GENERATE_DEFAULTS["guidance"],
+        "ref_image_size": GENERATE_DEFAULTS["ref_image_size"],
+    }
+    limits = {
+        "canvas_multiple": materials.CANVAS_MULTIPLE,
+        # series submission hard-rejects any fps != 24 (see _validate_series)
+        "fps": 24,
+        "max_reference_images": MAX_REFERENCE_IMAGES,
+        "max_reference_videos": MAX_REFERENCE_VIDEOS,
+        "max_reference_audios": MAX_REFERENCE_AUDIOS,
+        "max_steps": 200,
+        "lora_strength": [-10.0, 10.0],
+    }
+    return {**dialogs, "defaults": defaults, "limits": limits}
+
+
 async def list_models(request: web.Request) -> web.Response:
     app = request.app
     cache = app["models_cache"]
@@ -1386,9 +1803,11 @@ async def list_models(request: web.Request) -> web.Response:
         return _json({"ok": True, **cache["data"]})
     config = _config(request)
     loop = asyncio.get_running_loop()
-    data = await loop.run_in_executor(None, scan_models, config.models_dir, config.tokenizer_dir)
-    app["models_cache"] = {"at": time.time(), "data": data}
-    return _json({"ok": True, **data})
+    data = await loop.run_in_executor(
+        None, scan_models, config.models_dir, config.tokenizer_dir, config.cache_dir)
+    payload = {**data, "capabilities": _capabilities(data, config)}
+    app["models_cache"] = {"at": time.time(), "data": payload}
+    return _json({"ok": True, **payload})
 
 
 async def dependencies_view(request: web.Request) -> web.Response:

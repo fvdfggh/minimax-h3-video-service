@@ -17,6 +17,7 @@ is built from ``steps``.
 from __future__ import annotations
 
 import math
+import os
 from typing import Any, Callable, Optional, Sequence
 
 import torch
@@ -36,6 +37,11 @@ SCHEDULER_NAMES = (
 )
 DEFAULT_SAMPLER = "res_multistep"
 DEFAULT_SCHEDULER = "simple"
+
+#: ``H3SVC_STEP_X=1``: log the packed sampler state at every step boundary.
+#: Instrumentation only -- a per-stream digest, no arithmetic touches the latent.
+_STEP_X_HASH = str(os.environ.get("H3SVC_STEP_X", "") or "").strip().lower() not in (
+    "", "0", "false", "off", "no")
 
 #: KSampler.calculate_sigmas() adds a step and drops the penultimate sigma
 #: for these samplers (only the two UniPC entries are exposed by the API).
@@ -74,8 +80,14 @@ def time_shift_sigma(sigma: float, from_shift: float, to_shift: float) -> float:
 
 
 def sigma_table(shift: float, timesteps: int = 1000, multiplier: int = 1000) -> torch.Tensor:
-    ts = torch.arange(1, timesteps + 1, 1) / timesteps * multiplier
-    return torch.tensor([time_snr_shift(shift, float(t) / multiplier) for t in ts], dtype=torch.float32)
+    """``ModelSamplingDiscreteFlow.sigmas`` in ComfyUI's fp32 tensor arithmetic.
+
+    Doing the same numbers through Python floats shifts the last bit for many
+    step counts (steps 3/5/6/7/9-12 at shift 12 differ from
+    ``comfy.samplers.calculate_sigmas`` by one float32 ulp), which is enough to
+    stop a bit-exact match at exactly those step counts.
+    """
+    return _sigma_table_t(shift, timesteps, multiplier)
 
 
 def _sigma_table_t(shift: float, timesteps: int = 1000, multiplier: int = 1000) -> torch.Tensor:
@@ -228,6 +240,18 @@ def build_sigmas(scheduler: str, steps: int, shift: float,
     return sigmas
 
 
+def fewstep_sigmas(steps: int, shift: float) -> tuple[float, ...]:
+    """The H3-Tiny few-step grid: ``shift(linspace(1, 0, steps + 1))``.
+
+    The students were distilled on this grid (shift 12 in the reference) and
+    embed each step's endpoint ``r`` next to ``t``; KSampler's ``simple``
+    schedule samples the 1000-point table instead and lands one ulp off it.
+    """
+    grid = torch.linspace(1.0, 0.0, max(1, int(steps)) + 1, dtype=torch.float64)
+    shifted = (shift * grid / (1.0 + (shift - 1.0) * grid)).to(torch.float32)
+    return tuple(float(value) for value in shifted)
+
+
 def audio_scale(shift_video: float, shift_audio: Optional[float]) -> float:
     if shift_audio is None:
         return 1.0
@@ -242,7 +266,14 @@ def prepare_noise(
     audio_dtype: torch.dtype = torch.float32,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """One generator for both streams, video first: ComfyUI's nested prepare_noise."""
-    generator = torch.manual_seed(seed)
+    # A private generator, not ``torch.manual_seed``: that seeds the *process*
+    # CPU generator, and the series draws pass-1/pass-2 noise for several
+    # segments on parallel replica threads.  Measured with four threads on this
+    # seed: two distinct noise tensors came back, i.e. a segment silently
+    # sampled against another segment's draw.  The stream is unchanged (a
+    # Generator seeded with ``seed`` produces exactly what ``manual_seed`` did).
+    generator = torch.Generator(device="cpu")
+    generator.manual_seed(seed)
     video = torch.randn(tuple(video_shape), dtype=torch.float32, generator=generator, device="cpu").to(video_dtype)
     audio = torch.randn(tuple(audio_shape), dtype=torch.float32, generator=generator, device="cpu").to(audio_dtype)
     return video, audio
@@ -959,8 +990,10 @@ def sample_av(
     on_step: Optional[Callable[[int, int, float], None]] = None,
     should_cancel: Optional[Callable[[], None]] = None,
     inpaint: Any = None,
+    pacing: Any = None,
     on_denoised: Optional[Callable[[int, torch.Tensor, torch.Tensor], None]] = None,
     noise_scale: float = 1.0,
+    step_endpoints: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run a ComfyUI sampler on the packed audio+video latent.
 
@@ -970,13 +1003,18 @@ def sample_av(
     model's denoised x0 is scaled by ``guidance``. ``attention_backend`` picks
     the DiT attention kernel for this sample (``""`` = production ladder,
     ``existing`` = plain SDPA, ``comfy_kitchen_int8`` / ``sol_sm75_all_int8``).
+    ``step_endpoints`` hands the forward each step's next sigma, which the
+    few-step students embed as ``emb_r(r - t)``.
 
     ``model_fn(video_x, audio_x, sigma, context, payload)`` returns
     ``(video_velocity, audio_velocity)`` in each stream's native units.  The
     audio stream is carried as ``x_audio * sigma_a / sigma_v`` inside the pack,
     exactly like ``MiniMaxH3.forward``.  ``inpaint`` turns each step into
-    ComfyUI's ``KSamplerX0Inpaint``; ``on_denoised(step, video_x0, audio_x0)``
-    receives the blended x0 in native units (the relay source).
+    ComfyUI's ``KSamplerX0Inpaint``; ``pacing`` (an :class:`X0Relay`) makes step
+    ``k`` wait for the upstream segment's step-``k`` publish -- the director's
+    ``bus.wait(prev, step)`` wavefront -- even when this pass pins no head.
+    ``on_denoised(step, video_x0, audio_x0)`` receives the blended x0 in native
+    units (the relay source).
     """
     sampler = normalize_sampler(sampler)
     # the DiT reads this thread-local; set it here so every forward in this
@@ -1008,15 +1046,61 @@ def sample_av(
         sigma = float(torch.as_tensor(sigma_t).reshape(-1)[0])
         video_x = x_in[..., :nv].reshape(video_shape)
         audio_x = x_in[..., nv:].reshape(audio_shape)
-        sigma_v = max(sigma, 1e-6)
-        sigma_a = time_shift_sigma(sigma_v, shift_video, shift_audio) if shift_audio is not None else sigma_v
-        carry = sigma_a / sigma_v
+        # ComfyUI's ``time_shift_sigma`` runs on the fp32 timestep tensor; doing
+        # it in double moves t_a (and the fp16 carry) by ~1e-7, which the int8
+        # blocks amplify.  Keep the same fp32 arithmetic here.
+        sigma_v32 = torch.as_tensor(max(sigma, 1e-6), dtype=torch.float32, device=x_in.device)
+        sigma_a32 = (time_shift_sigma(sigma_v32, shift_video, shift_audio)
+                     if shift_audio is not None else sigma_v32)
+        sigma_v = float(sigma_v32)
+        sigma_a = float(sigma_a32)
+        carry = float(sigma_a32 / sigma_v32)
+
+        index = 0 if step is None else int(step)
+        if refreshed[0] != index:
+            # Director bus.wait(prev, step): never advance past the upstream's
+            # same step, whether or not this pass pins a head.
+            if inpaint is not None:
+                inpaint.pace(index + 1, should_cancel=should_cancel)
+            elif pacing is not None:
+                pacing.wait(index + 1, should_cancel=should_cancel)
+            refreshed[0] = index
+
+        # Few-step students embed each step's endpoint r next to t. r is the
+        # next sigma of the grid (nearest match, like the node's stage wrapper),
+        # so a sampler that evaluates a sigma off the grid still gets the grid's
+        # interval end.
+        call_payload = payload
+        if step_endpoints:
+            at = int((schedule - sigma_v32).abs().argmin())
+            call_payload = {**payload,
+                            "next_sigma": float(schedule[min(at + 1, len(schedule) - 1)])}
+
+        # ComfyUI's model_base casts the packed latent to the compute dtype, and
+        # MiniMaxH3.forward applies the audio carry there; the carry-inverse runs
+        # in that dtype too. Reproduce both roundings or the sampler drifts.
+        fp16_boundary = bool(getattr(getattr(model_fn, "__self__", None), "fp16_exact", False))
+        if fp16_boundary:
+            # comfy casts these coefficients (computed at fp32) down to fp16
+            carry16 = (sigma_a32 / sigma_v32).to(torch.float16)
+            k_audio16 = (1.0 + (scale - 1.0) * sigma_a32).to(torch.float16)
+
+        def run_model(video_arg, audio_arg, **model_kwargs):
+            if not fp16_boundary:
+                video_vel, audio_vel = model_fn(video_arg, audio_arg * carry, sigma, context,
+                                                call_payload, **model_kwargs)
+                if scale != 1.0:
+                    audio_vel = ((1.0 - scale) * (audio_arg * carry)
+                                 + (1.0 + (scale - 1.0) * sigma_a) * audio_vel)
+                return video_vel, audio_vel
+            carried = audio_arg.to(torch.float16) * carry16
+            video_vel, audio_vel = model_fn(video_arg.to(torch.float16), carried, sigma,
+                                            context, call_payload, **model_kwargs)
+            if scale != 1.0:
+                audio_vel = (1.0 - scale) * carried + k_audio16 * audio_vel
+            return video_vel, audio_vel
 
         if inpaint is not None:
-            index = 0 if step is None else int(step)
-            if refreshed[0] != index:
-                inpaint.refresh(index + 1, should_cancel=should_cancel)
-                refreshed[0] = index
             video_mask = inpaint.video_mask(sigma)
             audio_mask, audio_mask_q = inpaint.audio_masks()
             clean_video = inpaint.latent_video
@@ -1029,22 +1113,42 @@ def sample_av(
             blend = (audio_mask_q - audio_mask) / open_audio.clamp(min=1e-6)
             blend = torch.where(audio_mask < 1.0, blend.clamp(0.0, 1.0), torch.zeros_like(blend))
             audio_in = audio_x * audio_mask + (injected_audio + blend * (audio_x - injected_audio)) * open_audio
-            video_vel, audio_vel = model_fn(
-                video_in, audio_in * carry, sigma, context, payload,
-                denoise_mask=video_mask, audio_denoise_mask=audio_mask_q,
-            )
-            if scale != 1.0:
-                audio_vel = (1.0 - scale) * (audio_in * carry) + (1.0 + (scale - 1.0) * sigma_a) * audio_vel
-            den_v = (video_in - sigma * video_vel) * guidance
-            den_a = (audio_in - sigma * audio_vel) * guidance
+            if os.environ.get("H3SVC_INPAINT_PROBE"):
+                w = min(7, int(video_in.shape[2]))
+
+                def _row(t):
+                    return ",".join("%.6g" % v for v in
+                                    t.detach().float()[0, 0, :w, 0, 0].cpu().tolist())
+
+                print(f"[iprobe] svc step={index + 1} T={video_in.shape[2]}"
+                      f" sigma={sigma:.6g} dtype={video_in.dtype}"
+                      f" vmask={_row(video_mask)}"
+                      f" amask={','.join('%.4g' % v for v in audio_mask_q.detach().float().reshape(-1)[:6].cpu().tolist())}"
+                      f" x={_row(video_in)} clean={_row(clean_video)}"
+                      f" noise={_row(inpaint.noise_video)}", flush=True)
+                if index == 0:
+                    ticks = (0, 16, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 44, 48, 80)
+
+                    def _a(t):
+                        x = t.detach().float()[0, 0, 0]
+                        n = int(x.shape[-1])
+                        return ",".join("%.6g" % float(x[min(i, n - 1)]) for i in ticks)
+
+                    print(f"[iprobe] svc1 T={video_in.shape[2]} aticks={list(ticks)}"
+                          f" vx={_row(video_x)} vclean={_row(clean_video)}"
+                          f" vnoise={_row(inpaint.noise_video)}"
+                          f" ax={_a(audio_x)} aclean={_a(clean_audio)}"
+                          f" amask={_a(audio_mask)} amaskq={_a(audio_mask_q)}", flush=True)
+            video_vel, audio_vel = run_model(video_in, audio_in,
+                                             denoise_mask=video_mask, audio_denoise_mask=audio_mask_q)
+            den_v = (video_in - sigma * video_vel.float()) * guidance
+            den_a = (audio_in - sigma * audio_vel.float()) * guidance
             den_v = den_v * video_mask + clean_video * open_video
             den_a = den_a * audio_mask + (clean_audio * scale) * open_audio
         else:
-            video_vel, audio_vel = model_fn(video_x, audio_x * carry, sigma, context, payload)
-            if scale != 1.0:
-                audio_vel = (1.0 - scale) * (audio_x * carry) + (1.0 + (scale - 1.0) * sigma_a) * audio_vel
-            den_v = (video_x - sigma * video_vel) * guidance
-            den_a = (audio_x - sigma * audio_vel) * guidance
+            video_vel, audio_vel = run_model(video_x, audio_x)
+            den_v = (video_x - sigma * video_vel.float()) * guidance
+            den_a = (audio_x - sigma * audio_vel.float()) * guidance
 
         if step is not None and int(step) not in recorded:
             recorded[int(step)] = (den_v, den_a / scale)
@@ -1055,6 +1159,18 @@ def sample_av(
         if should_cancel is not None:
             should_cancel()
         index = int(d.get("i", 0))
+        if _STEP_X_HASH:
+            from . import fingerprint as _fp
+            flat = d.get("x")
+            if flat is not None:
+                _v = flat[..., :nv].reshape(video_shape)
+                _a = flat[..., nv:].reshape(audio_shape)
+                print(f"[hash] pass1.xin step={index + 1} "
+                      f"v={_fp.digest(_v)} a={_fp.digest(_a)}", flush=True)
+            if index < 2 and d.get("denoised") is not None:
+                torch.save(d["denoised"].detach().to("cpu"),
+                           os.path.join(os.environ.get("H3SVC_STEP_X_DIR", "."),
+                                        f"_six_svc_step{index + 1}_x0.pt"))
         done = recorded.get(index)
         if on_denoised is not None and done is not None:
             on_denoised(index + 1, done[0], done[1])

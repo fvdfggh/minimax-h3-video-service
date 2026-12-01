@@ -21,6 +21,9 @@ from typing import Callable, Sequence
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.nn.attention import SDPBackend, sdpa_kernel
+
+import comfy_kitchen as ck
 
 from .dit import Linear, RMSNorm
 
@@ -29,6 +32,13 @@ LayerHook = Callable[[int, nn.Module], None]
 DEFAULT_ROPE_THETA = 5_000_000.0
 DEFAULT_NORM_EPS = 1e-6
 EMBEDDING_DTYPE = torch.bfloat16
+#: The reference text tower runs its residual stream in fp16 (ComfyUI's
+#: ``h3mg/te_accel`` casts the fp32 embeds down and passes ``dtype=fp16``).
+TEXT_COMPUTE_DTYPE = torch.float16
+#: ComfyUI's SDPA backend priority, verbatim (comfy/ops.py).
+SDPA_BACKEND_PRIORITY = [SDPBackend.FLASH_ATTENTION, SDPBackend.CUDNN_ATTENTION,
+                         SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]
+SDPA_LARGE_INPUT = 1024 * 128
 #: Qwen3-VL interleaved mRoPE sections (T, H, W) over head_dim / 2
 DEFAULT_ROPE_DIMS = (24, 20, 20)
 
@@ -57,46 +67,38 @@ class Embedding(nn.Module):
         return F.embedding(input_ids, self.weight)
 
 
-def rope_tables(seq_len: int, head_dim: int, theta: float, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
-    """Split-half rotary tables: dim i rotates against dim i + head_dim/2.
+def text_rope_matrix(position_ids: torch.Tensor, head_dim: int, theta: float,
+                     device: torch.device) -> torch.Tensor:
+    """ComfyUI's split-half rope matrix (``precompute_freqs_cis`` + ``rope_matrix``).
 
-    Text-only prompts carry no image positions, so the mRoPE axes collapse to a
-    single position sequence and this is plain RoPE over the token index.
+    ``position_ids`` is ``(1, seq)`` for text-only prompts and ``(3, seq)`` when
+    image spans own their T/H/W positions; the latter takes the interleaved
+    mRoPE branch, where T fills every dimension and H/W replace every third slot
+    of their section. The result is packed as 2x2 rotation blocks so the same
+    compiled kernel ComfyUI uses (``comfy_kitchen.apply_rope_split_half``) can
+    consume it.
     """
-    inv_freq = 1.0 / (theta ** (torch.arange(0, head_dim, 2, device=device, dtype=torch.float32) / head_dim))
-    angles = torch.outer(torch.arange(seq_len, device=device, dtype=torch.float32), inv_freq)
-    emb = torch.cat((angles, angles), dim=-1)
-    cos = emb.cos().view(1, 1, seq_len, head_dim)
-    sin = emb.sin().view(1, 1, seq_len, head_dim)
-    return cos, sin
-
-
-def mrope_tables(
-    position_ids: torch.Tensor,
-    head_dim: int,
-    theta: float,
-    rope_dims: Sequence[int] = DEFAULT_ROPE_DIMS,
-    device: torch.device | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Interleaved 3-axis mRoPE tables from ``(3, seq)`` position ids.
-
-    The temporal axis fills every dimension; H and W replace every third slot
-    of their section, which is how Qwen3-VL packs three positions into one
-    rotary table. The table is duplicated before ``cos`` so split-half rotation
-    sees the same angle on both halves of each pair.
-    """
-    device = device or position_ids.device
-    inv_freq = 1.0 / (theta ** (torch.arange(0, head_dim, 2, device=device, dtype=torch.float32) / head_dim))
-    freqs = (inv_freq[None, :, None] * position_ids.to(device).float()[:, None, :]).transpose(1, 2)
-    interleaved = freqs[0].clone()
-    for axis, offset in ((1, 1), (2, 2)):
-        length = rope_dims[axis] * 3
-        index = slice(offset, length, 3)
-        interleaved[..., index] = freqs[axis, ..., index]
-    emb = torch.cat((interleaved, interleaved), dim=-1)
-    cos = emb.cos().unsqueeze(0).unsqueeze(0)
-    sin = emb.sin().unsqueeze(0).unsqueeze(0)
-    return cos, sin
+    theta_numerator = torch.arange(0, head_dim, 2, device=device).float()
+    inv_freq = 1.0 / (theta ** (theta_numerator / head_dim))
+    inv_freq_expanded = inv_freq[None, :, None].float().expand(position_ids.shape[0], -1, 1)
+    position_ids_expanded = position_ids[:, None, :].float()
+    freqs = (inv_freq_expanded.float() @ position_ids_expanded.float()).transpose(1, 2)
+    if position_ids.shape[0] > 1:
+        interleaved = freqs[0].clone()
+        for axis, offset in ((1, 1), (2, 2)):
+            length = DEFAULT_ROPE_DIMS[axis] * 3
+            index = slice(offset, length, 3)
+            interleaved[..., index] = freqs[axis, ..., index]
+        emb = torch.cat((interleaved, interleaved), dim=-1)
+        cos = emb.cos().unsqueeze(0)
+        sin = emb.sin().unsqueeze(0)
+    else:
+        emb = torch.cat((freqs, freqs), dim=-1)
+        cos = emb.cos().unsqueeze(1)
+        sin = emb.sin().unsqueeze(1)
+    half = sin.shape[-1] // 2
+    matrix = torch.stack((cos[..., :half], -sin[..., half:], sin[..., :half], cos[..., half:]), dim=-1)
+    return matrix.reshape(*matrix.shape[:-1], 2, 2)
 
 
 def mrope_position_ids(spans: Sequence[dict], grids: Sequence[torch.Tensor], seq_len: int,
@@ -150,11 +152,6 @@ def vision_inputs(spans: Sequence[dict], features: Sequence[dict], seq_len: int,
     return masks, deepstack
 
 
-def _rotate_half(x: torch.Tensor) -> torch.Tensor:
-    first, second = x.chunk(2, dim=-1)
-    return torch.cat((-second, first), dim=-1)
-
-
 class Attention(nn.Module):
     def __init__(
         self,
@@ -176,20 +173,43 @@ class Attention(nn.Module):
         self.q_norm = RMSNorm(head_dim, eps)
         self.k_norm = RMSNorm(head_dim, eps)
 
-    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, matrix: torch.Tensor) -> torch.Tensor:
         batch, seq, _ = x.shape
         q = self.q_proj(x).view(batch, seq, self.num_heads, self.head_dim).transpose(1, 2)
         k = self.k_proj(x).view(batch, seq, self.num_kv_heads, self.head_dim).transpose(1, 2)
         v = self.v_proj(x).view(batch, seq, self.num_kv_heads, self.head_dim).transpose(1, 2)
         q = self.q_norm(q)
         k = self.k_norm(k)
-        q = q * cos + _rotate_half(q) * sin
-        k = k * cos + _rotate_half(k) * sin
-        out = F.scaled_dot_product_attention(
-            q, k, v, is_causal=True, enable_gqa=self.num_heads != self.num_kv_heads
-        )
+        if matrix.dim() == 5:
+            # ComfyUI's apply_rope: the per-sequence matrix needs the leading
+            # batch axis the fused kernel broadcasts the heads onto.
+            matrix = matrix.unsqueeze(0)
+        q, k = ck.apply_rope_split_half(q, k, matrix)
+        if self.num_heads != self.num_kv_heads:
+            # ComfyUI's SDPA path repeats the KV heads whenever the fused
+            # kernels cannot take GQA together with an additive mask.
+            repeat = self.num_heads // self.num_kv_heads
+            k = k.repeat_interleave(repeat, dim=1)
+            v = v.repeat_interleave(repeat, dim=1)
+        mask = self._causal_mask(seq, q.dtype, q.device)
+        if q.nelement() >= SDPA_LARGE_INPUT:
+            with sdpa_kernel(SDPA_BACKEND_PRIORITY, set_priority=True):
+                out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, dropout_p=0.0,
+                                                     is_causal=False)
+        else:
+            out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, dropout_p=0.0,
+                                                 is_causal=False)
         out = out.transpose(1, 2).reshape(batch, seq, self.num_heads * self.head_dim)
         return self.o_proj(out)
+
+    def _causal_mask(self, seq: int, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+        cached = getattr(self, "_mask_cache", None)
+        if cached is not None and cached[0] == seq and cached[1] == dtype and cached[2] == device:
+            return cached[3]
+        mask = torch.empty(seq, seq, dtype=dtype, device=device).fill_(
+            torch.finfo(dtype).min / 4).triu_(1).unsqueeze(0).unsqueeze(0)
+        self._mask_cache = (seq, dtype, device, mask)
+        return mask
 
 
 class MLP(nn.Module):
@@ -220,8 +240,8 @@ class TextBlock(nn.Module):
         self.post_attention_layernorm = RMSNorm(hidden_size, eps)
         self.mlp = MLP(hidden_size, intermediate_size, dtype)
 
-    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-        x = x + self.self_attn(self.input_layernorm(x), cos, sin)
+    def forward(self, x: torch.Tensor, matrix: torch.Tensor) -> torch.Tensor:
+        x = x + self.self_attn(self.input_layernorm(x), matrix)
         return x + self.mlp(self.post_attention_layernorm(x))
 
 
@@ -256,13 +276,14 @@ class TextTower(nn.Module):
         """Token ids [B, S] -> fp32 hidden states on the embedding's device."""
         return self.embed_tokens(input_ids).to(torch.float32)
 
-    def _rope(self, seq_len: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+    def _rope(self, seq_len: int, device: torch.device) -> torch.Tensor:
         cached = self._rope_cache
         if cached is not None and cached[0] == seq_len and cached[1] == device:
-            return cached[2], cached[3]
-        cos, sin = rope_tables(seq_len, self.head_dim, self.rope_theta, device)
-        self._rope_cache = (seq_len, device, cos, sin)
-        return cos, sin
+            return cached[2]
+        position_ids = torch.arange(0, seq_len, device=device).unsqueeze(0)
+        matrix = text_rope_matrix(position_ids, self.head_dim, self.rope_theta, device)
+        self._rope_cache = (seq_len, device, matrix)
+        return matrix
 
     def forward(
         self,
@@ -272,15 +293,15 @@ class TextTower(nn.Module):
         visual_pos_masks: torch.Tensor | None = None,
         deepstack_embeds: Sequence[torch.Tensor] | None = None,
     ) -> torch.Tensor:
-        x = embeds.to(torch.float32)
+        x = embeds.to(TEXT_COMPUTE_DTYPE)
         if position_ids is None:
-            cos, sin = self._rope(x.shape[1], x.device)
+            matrix = self._rope(x.shape[1], x.device)
         else:
-            cos, sin = mrope_tables(position_ids, self.head_dim, self.rope_theta, device=x.device)
+            matrix = text_rope_matrix(position_ids, self.head_dim, self.rope_theta, x.device)
         for index, layer in enumerate(self.layers):
             if layer_hook is not None:
                 layer_hook(index, layer)
-            x = layer(x, cos, sin)
+            x = layer(x, matrix)
             # DeepStack: the vision tower's per-layer features land in the
             # first decoder layers, added at the image positions only.
             if deepstack_embeds is not None and index < len(deepstack_embeds):
@@ -349,8 +370,15 @@ class VisionAttention(nn.Module):
     def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
         seq = x.shape[0]
         q, k, v = self.qkv(x).view(seq, 3, self.num_heads, self.head_dim).permute(1, 0, 2, 3).unbind(0)
-        q = q * cos + _rotate_half(q) * sin
-        k = k * cos + _rotate_half(k) * sin
+        # ComfyUI's ViT rotates (seq, heads, dim) through the same fused kernel
+        # the decoder uses: the 2x2 split-half matrix carries one (heads=1) slot
+        # that broadcasts, so q/k keep the model dtype.
+        half = sin.shape[-1] // 2
+        matrix = torch.stack((cos[..., :half], -sin[..., half:], sin[..., :half],
+                              cos[..., half:]), dim=-1)
+        matrix = matrix.reshape(*matrix.shape[:-1], 2, 2).unsqueeze(0)
+        q, k = ck.apply_rope_split_half(q.unsqueeze(0), k.unsqueeze(0), matrix)
+        q, k = q.squeeze(0), k.squeeze(0)
         out = F.scaled_dot_product_attention(
             q.transpose(0, 1).unsqueeze(0), k.transpose(0, 1).unsqueeze(0),
             v.transpose(0, 1).unsqueeze(0), is_causal=False,
@@ -443,12 +471,15 @@ class VisionTower(nn.Module):
             for _ in self.deepstack_visual_indexes
         ])
 
-    def rot_pos_emb(self, grid: torch.Tensor) -> torch.Tensor:
+    def rot_pos_emb(self, grid: torch.Tensor, dtype: torch.dtype | None = None) -> torch.Tensor:
         merge = self.spatial_merge_size
         rows = grid.tolist()
         max_hw = max(max(h, w) for _, h, w in rows)
-        freq_table = torch.outer(torch.arange(max_hw, device=self.inv_freq.device,
-                                              dtype=torch.float32), self.inv_freq)
+        # ComfyUI's VisionRotaryEmbedding lives in the model dtype, so the outer
+        # product and every cos/sin below round at fp16 for the director's tower.
+        inv_freq = self.inv_freq.to(dtype) if dtype is not None else self.inv_freq
+        freq_table = torch.outer(torch.arange(max_hw, device=inv_freq.device,
+                                              dtype=inv_freq.dtype), inv_freq)
         device = freq_table.device
         total = sum(int(t * h * w) for t, h, w in rows)
         pos_ids = torch.empty((total, 2), dtype=torch.long, device=device)
@@ -506,7 +537,7 @@ class VisionTower(nn.Module):
     def forward(self, patches: torch.Tensor, grid: torch.Tensor) -> tuple[torch.Tensor, list[torch.Tensor]]:
         x = self.patch_embed(patches)
         x = x + self.fast_pos_embed_interpolate(grid).to(x.device)
-        rotary = self.rot_pos_emb(grid).to(x.device)
+        rotary = self.rot_pos_emb(grid, x.dtype).to(x.device)
         # (N, 2 * rotary_dim) = head_dim; both halves share the same angle, so
         # split-half rotation pairs dim j with dim j + head_dim/2
         emb = torch.cat((rotary, rotary), dim=-1)

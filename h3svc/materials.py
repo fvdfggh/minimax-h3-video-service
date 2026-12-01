@@ -57,7 +57,7 @@ _IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".t
 _VIDEO_SUFFIXES = {".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v", ".mpg", ".mpeg"}
 _AUDIO_SUFFIXES = {".wav", ".mp3", ".flac", ".ogg", ".opus", ".m4a", ".aac", ".wma"}
 _MATERIAL_KEYS = {"image", "video", "audio", "text", "file", "name", "subfolder",
-                  "frame_index", "noise_aug", "fit"}
+                  "frame_index", "noise_aug", "fit", "index"}
 #: spec kind -> (accepted name keys, accepted suffixes, what the caller asked for)
 _SPEC_FILES = {
     "reference": (("image", "file", "name"), _IMAGE_SUFFIXES, "a still image"),
@@ -175,6 +175,13 @@ def _parse_keyframe(spec: dict[str, Any], root: Path, index: int) -> dict[str, A
     if fit not in ("center", "stretch"):
         raise ValueError(f"{where}.fit must be 'center' or 'stretch'")
     entry["fit"] = "center" if fit == "center" else "disabled"
+    # pack slot id (per material kind) — the director's anchor sort key is
+    # ``(frame_idx, index)``; absent ids fall back to the payload position
+    slot = spec.get("index")
+    if slot is not None:
+        if isinstance(slot, bool) or not isinstance(slot, int):
+            raise ValueError(f"{where}.index must be an integer")
+        entry["index"] = slot
     return entry
 
 
@@ -237,12 +244,17 @@ def parse_specs(
 # --------------------------------------------------------------------------- #
 
 def load_image(path: str | Path) -> torch.Tensor:
-    """Image file -> ``[1, H, W, 3]`` float32 in [0, 1] (RGB, EXIF upright)."""
+    """Image file -> ``[1, H, W, 3]`` float32 in [0, 1] (RGB, raw pixels).
+
+    The director reads references with ``Image.open(path).convert("RGB")``
+    without honouring EXIF orientation, so a phone JPEG is used exactly as the
+    stored raster lies — matching it is what keeps the anchor pixels identical.
+    """
     import numpy as np
-    from PIL import Image, ImageOps
+    from PIL import Image
 
     with Image.open(path) as handle:
-        image = ImageOps.exif_transpose(handle).convert("RGB")
+        image = handle.convert("RGB")
         array = np.asarray(image, dtype=np.uint8)
     return torch.from_numpy(array.astype(np.float32) / 255.0).unsqueeze(0)
 
@@ -338,16 +350,18 @@ def filter_and_renumber(
 
 def reference_size(
     width: int, height: int, canvas_width: int, canvas_height: int,
-    ref_image_size: str | int,
+    ref_image_size: str,
 ) -> tuple[int, int]:
-    """Reference-image fit. ``"match"``/``"max"`` are the official node; a number
-    is the director's ``ref_max_size`` long-edge cap."""
+    """Reference-image fit, identical to the director's still-image rule.
+
+    ``"match"`` fits the canvas area; anything else (``"max"`` after the API's
+    normalisation, see ``api._ref_image_size``) is the short-edge cap — the same
+    ``if match … else short_edge`` split as ``director/batch_prepare.py``.
+    """
     if ref_image_size == "match":
         scale = min(1.0, ((canvas_width * canvas_height) / (width * height)) ** 0.5)
-    elif ref_image_size == "max":
-        scale = min(1.0, REF_IMAGE_SHORT_EDGE / min(width, height))
     else:
-        scale = min(1.0, float(ref_image_size) / max(width, height))
+        scale = min(1.0, REF_IMAGE_SHORT_EDGE / min(width, height))
     tw = max(CANVAS_MULTIPLE, round(width * scale / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
     th = max(CANVAS_MULTIPLE, round(height * scale / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
     return tw, th
@@ -358,7 +372,7 @@ def prepare_references(
     *,
     canvas_width: int,
     canvas_height: int,
-    ref_image_size: str | int = "match",
+    ref_image_size: str = "match",
 ) -> list[dict[str, Any]]:
     """Reference image files -> DiT blocks with their own latent grid."""
     blocks = []
@@ -375,13 +389,20 @@ def prepare_references(
             "latent_h": rh // 16,
             "latent_w": rw // 16,
             "latent": None,
-            # the same resized pixels feed the VAE and the text encoder's vision
-            # tower; kept until the prompt is encoded, then dropped
-            "_image": resized,
+            # r2v: the VAE sees the fitted canvas pixels, the Qwen vision tower
+            # sees the native image (director/batch_prepare.py:486 passes
+            # ``img[:1, ..., :3]``); both kept until used, then dropped
+            "_image": image[:1, ..., :3],
             "_pixels": to_vae_pixels(resized),
             "_sha256": spec["sha256"],
         })
     return blocks
+
+
+def _anchor_slot(spec: dict[str, Any], anchors: list[dict[str, Any]]) -> int:
+    """Director fallback for the anchor sort id: the payload position."""
+    slot = spec.get("index")
+    return int(slot) if slot is not None else len(anchors)
 
 
 def prepare_keyframes(
@@ -392,6 +413,7 @@ def prepare_keyframes(
     frame_count: int,
     audio_t: int = 0,
     keyframe_offset: int = 0,
+    fps: float = REFERENCE_FPS,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     """Keyframe files -> anchors on the segment's sample timeline.
 
@@ -401,10 +423,13 @@ def prepare_keyframes(
     the text guides (resolved to the sample timeline, appended to the prompt
     later — H3 carries text as prompt time codes, not as a latent).
 
-    AddGuide semantics per mode: an image anchors one frame; a clip is cropped
-    to ``17k+5`` frames (first frame only below 5) and further to what is left
-    of the segment; an audio anchor keeps ``max_rt = floor(audio_t -
-    FRAME_RESCALE * resolved)`` audio-latent frames.
+    AddGuide semantics per mode: an image anchors one frame; a clip is loaded
+    at the timeline's long edge at ``fps`` (the director's clip loader), its
+    length is what the container says (padded with the last frame, capped by
+    the room left), cropped to ``17k+5`` frames (first frame only below 5); an
+    audio anchor keeps ``max_rt = floor(audio_t - FRAME_RESCALE * resolved)``
+    audio-latent frames. Anchors come back sorted by ``(frame, index)`` — the
+    director's ``(frame_idx, index)`` order — ties keeping payload order.
     """
     anchors: list[dict[str, Any]] = []
     dropped: list[dict[str, Any]] = []
@@ -444,7 +469,7 @@ def prepare_keyframes(
                                 "frame_index": spec["frame_index"],
                                 "resolved": resolved, "reason": f"undecodable audio ({exc})"})
                 continue
-            anchor = {
+            anchors.append({
                 "resolved_frame_index": resolved,
                 "latent": None,
                 "audio_latent": None,
@@ -452,14 +477,23 @@ def prepare_keyframes(
                 "_sha256": spec["sha256"],
                 "_waveform": waveform,
                 "_max_audio_rt": max_rt,
-            }
-            anchors.append(anchor)
+                "_index": _anchor_slot(spec, anchors),
+            })
             continue
 
         if mode == "video":
             room = frame_count - resolved
+            # director `_keyframe_clip_frames`: the clip keeps its own length
+            # (capped by the room left); metadata-less clips fall back to the room
+            take = room
+            clip_len = clip_frame_count(spec["path"], fps)
+            if clip_len > 0:
+                take = min(room, clip_len)
             try:
-                raw = decode_video_frames(spec["path"], limit=room)
+                raw = decode_video_frames(spec["path"], limit=take,
+                                          frame_rate=fps, pad=True)
+                # director's add-guide clip load: long edge first, canvas second
+                raw = _resize_clip_long_edge(raw, max(int(canvas_width), int(canvas_height)))
             except Exception as exc:  # a broken upload must not kill the run
                 dropped.append({"name": spec["name"], "mode": mode,
                                 "frame_index": spec["frame_index"],
@@ -494,7 +528,12 @@ def prepare_keyframes(
             }
         if 0.0 <= aug < HARD_KEYFRAME_AUG:
             anchor["_noise_aug"] = aug
+        anchor["_index"] = _anchor_slot(spec, anchors)
         anchors.append(anchor)
+    # the director sorts the add-guide list by (frame_idx, pack index); the pack
+    # index is per material kind, so an image and a clip on the same frame order
+    # by their own slot ids, not by payload order
+    anchors.sort(key=lambda anchor: (anchor["resolved_frame_index"], anchor["_index"]))
     return anchors, dropped, texts
 
 
@@ -596,29 +635,49 @@ def _audio_to_vae(waveform: torch.Tensor, sample_rate: int) -> torch.Tensor:
     return waveform.contiguous()
 
 
-def decode_video_frames(path: str | Path, limit: int | None = None) -> torch.Tensor:
-    """Video file -> RGB frames at 24 fps, uint8 ``[T, H, W, 3]``.
+def decode_video_frames(
+    path: str | Path,
+    limit: int | None = None,
+    *,
+    frame_rate: float = REFERENCE_FPS,
+    pad: bool = False,
+) -> torch.Tensor:
+    """Video file -> RGB frames at ``frame_rate`` (timeline rate), uint8 ``[T,H,W,3]``.
 
-    Frames are nearest-index resampled from the stream's own rate (identity at
-    24 fps); only enough frames for the caller's ``limit`` are converted, so a
-    long reference never materializes in full.
+    Frames are nearest-index resampled from the stream's own rate, exactly like
+    the director's ``load_video_resampled`` (``round(i / frame_rate * native)``);
+    only enough frames for the caller's ``limit`` are converted, so a long
+    reference never materializes in full. ``pad`` fills indices past the end of
+    the clip with the last decoded frame — the director's reader does the same,
+    so a clip shorter than the segment still yields ``limit`` frames.
     """
     import av
 
+    frame_rate = float(frame_rate or REFERENCE_FPS)
     cap = None if limit is None else max(1, int(limit))
     frames: list[Any] = []
     with av.open(str(path)) as container:
         if not container.streams.video:
             raise ValueError(f"reference video has no video stream: {path}")
         stream = container.streams.video[0]
-        rate = float(stream.average_rate) if stream.average_rate else float(REFERENCE_FPS)
-        step = rate / REFERENCE_FPS
+        rate = stream.average_rate or getattr(stream, "guessed_rate", None)
+        try:
+            rate = float(rate) if rate else 0.0
+        except (TypeError, ValueError):
+            rate = 0.0
+        if rate <= 0:
+            rate = frame_rate
+        # same expression as the director's ``round(i / frame_rate * native)``:
+        # folding it into one step multiplier re-rounds the .5 ties differently
+        def source_index_for(index: int) -> int:
+            return int(round(index / frame_rate * rate))
+
         out_index = 0
         source_index = 0
         for frame in container.decode(stream):
-            while int(round(out_index * step)) < source_index:
+            while source_index_for(out_index) < source_index:
                 out_index += 1
-            while int(round(out_index * step)) == source_index:
+            while source_index_for(out_index) == source_index:
                 frames.append(frame.to_ndarray(format="rgb24"))
                 out_index += 1
                 if cap is not None and len(frames) >= cap:
@@ -628,9 +687,91 @@ def decode_video_frames(path: str | Path, limit: int | None = None) -> torch.Ten
             source_index += 1
     if not frames:
         raise ValueError(f"reference video decoded no frames: {path}")
+    if pad and cap is not None and len(frames) < cap:
+        frames.extend([frames[-1]] * (cap - len(frames)))
     import numpy as np
 
     return torch.from_numpy(np.stack(frames, axis=0))
+
+
+def _snap_canvas_dim(value: int, stride: int = CANVAS_MULTIPLE) -> int:
+    """Director ``snap_dimension``: nearest multiple of ``stride``, at least one."""
+    return max(stride, int(round(value / stride)) * stride)
+
+
+def clip_load_dims(source_width: int, source_height: int, long_edge: int) -> tuple[int, int]:
+    """Director ``resolve_output_dimensions(mode="long_edge")`` for clip loads."""
+    if source_width <= 0 or source_height <= 0:
+        return CANVAS_MULTIPLE, CANVAS_MULTIPLE
+    if max(source_width, source_height) <= long_edge:
+        return _snap_canvas_dim(source_width), _snap_canvas_dim(source_height)
+    scale = long_edge / max(source_width, source_height)
+    return (_snap_canvas_dim(int(round(source_width * scale))),
+            _snap_canvas_dim(int(round(source_height * scale))))
+
+
+def _resize_clip_long_edge(frames: torch.Tensor, long_edge: int) -> torch.Tensor:
+    """``[T, H, W, 3]`` uint8 -> the director's clip load resolution.
+
+    The director's ``load_video_resampled`` lands a keyframe clip on the
+    timeline's long edge first (BOX while shrinking, LANCZOS while enlarging)
+    and only then fits it to the segment canvas. Going straight from native
+    pixels to the canvas lands on different pixels whenever the material was
+    not authored at the canvas size.
+    """
+    import numpy as np
+    from PIL import Image
+
+    height, width = int(frames.shape[1]), int(frames.shape[2])
+    out_w, out_h = clip_load_dims(width, height, int(long_edge))
+    if (out_w, out_h) == (width, height):
+        return frames
+    resample = (Image.Resampling.BOX if out_w < width or out_h < height
+                else Image.Resampling.LANCZOS)
+    resized = [
+        np.asarray(Image.fromarray(sample).resize((out_w, out_h), resample=resample))
+        for sample in frames[..., :3].numpy()
+    ]
+    return torch.from_numpy(np.stack(resized, axis=0))
+
+
+def clip_frame_count(path: str | Path, frame_rate: float = REFERENCE_FPS) -> int:
+    """Director ``_keyframe_clip_frames`` container branch: clip length on the
+    timeline grid (``round(native frames * frame_rate / native fps)``).
+
+    The pack's keyframe rows carry no frame count / duration, so the director
+    ends up here too. ``0`` means the container cannot say — the caller then
+    falls back to what is left of the segment (the director does the same).
+    """
+    import av
+
+    frame_rate = float(frame_rate or REFERENCE_FPS)
+    try:
+        with av.open(str(path)) as container:
+            if not container.streams.video:
+                return 0
+            stream = container.streams.video[0]
+            native = stream.average_rate or getattr(stream, "guessed_rate", None)
+            try:
+                native = float(native) if native else 0.0
+            except (TypeError, ValueError):
+                native = 0.0
+            count = int(getattr(stream, "frames", 0) or 0)
+            if count <= 0:
+                duration = 0.0
+                if getattr(stream, "duration", None):
+                    duration = float(stream.duration) * float(stream.time_base)
+                if duration <= 0 and getattr(container, "duration", None):
+                    duration = float(container.duration) / 1_000_000.0
+                if duration > 0 and native > 0:
+                    count = int(round(duration * native))
+            if count <= 0:
+                return 0
+            if native > 0 and abs(native - frame_rate) > 0.5:
+                count = max(1, int(round(count * frame_rate / native)))
+            return count
+    except Exception:
+        return 0
 
 
 def decode_audio(path: str | Path, *, required: bool = False) -> torch.Tensor | None:
@@ -682,41 +823,55 @@ def prepare_reference_videos(
     specs: list[dict[str, Any]],
     *,
     frame_count: int,
+    canvas_width: int,
+    canvas_height: int,
+    fps: float = REFERENCE_FPS,
 ) -> list[dict[str, Any]]:
     """Reference video files -> decoded frames, Qwen sampling and audio tracks.
 
-    The frames are the VAE's input (resized uint8); ``_qwen`` is the 2 fps
-    sample the text encoder's vision tower sees, with the per-block timestamps
-    ComfyUI emits. Audio is the explicit soundtrack when given, else the
-    container's own track (silently absent if there is none).
+    Same geometry as the director: the clip is loaded at the timeline's long
+    edge first and *then* fitted to the 768-short-edge canvas, so the loaded
+    size — not the native size — decides the VAE grid (an HD clip ends at
+    ~832×480, not 1344×768). It is resampled to ``frame_count`` frames at
+    ``fps`` and a short clip is padded with its last frame, exactly like
+    ``load_reference_video_clip``. The frames are the VAE's input (resized
+    uint8); ``_qwen`` is the 2 fps sample of the long-edge frames (the director
+    hands the vision tower the loaded tensor, not the canvas fit), with the
+    per-block timestamps ComfyUI emits. Audio is the explicit soundtrack when
+    given, else the container's own track (silently absent if there is none).
     """
+    long_edge = max(int(canvas_width), int(canvas_height))
     blocks: list[dict[str, Any]] = []
     for spec in specs:
-        raw = decode_video_frames(spec["path"], limit=frame_count)
+        raw = decode_video_frames(spec["path"], limit=frame_count,
+                                  frame_rate=fps, pad=True)
+        raw = _resize_clip_long_edge(raw, long_edge)
         height, width = int(raw.shape[1]), int(raw.shape[2])
         canvas_w, canvas_h = adapt_canvas(width, height)
         if width * height < canvas_w * canvas_h:
             canvas_w = max(CANVAS_MULTIPLE, round(width / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
             canvas_h = max(CANVAS_MULTIPLE, round(height / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
-        frames = _resize_frames(raw, canvas_w, canvas_h)
-        del raw
-        n = int(frames.shape[0])
+        n = int(raw.shape[0])
+        if n > frame_count:
+            n = int(frame_count)
         if n < 5:
             raise ValueError(
-                f"reference video {spec['name']} has {n} frames at 24 fps; "
+                f"reference video {spec['name']} has {n} frames at {fps:g} fps; "
                 "H3 reference videos need at least 5 (~0.2s)")
         while n % 17 != 5:
             n -= 1
-        frames = frames[:n]
+        loaded = raw[:n]
+        frames = _resize_frames(loaded, canvas_w, canvas_h)
 
-        # Qwen sees 2 fps, one temporal block per frame pair
+        # Qwen sees 2 fps of the long-edge load; the tokenizer repeat-pads an
+        # odd sample count to whole temporal blocks
         sample_idx = list(range(0, n, REFERENCE_FPS // 2))
-        qwen = frames[sample_idx].float().div_(255.0)
+        qwen = loaded[sample_idx].float().div_(255.0)
         timestamps = [index / 2.0 for index in range(len(sample_idx))]
         if len(timestamps) % 2:
             qwen = torch.cat([qwen, qwen[-1:]], dim=0)
             timestamps = timestamps + [timestamps[-1]]
-
+        del raw, loaded
         explicit = spec.get("audio_path")
         waveform = decode_audio(explicit or spec["path"], required=explicit is not None)
         blocks.append({
@@ -890,7 +1045,7 @@ def encode_references(
     *,
     canvas_width: int,
     canvas_height: int,
-    ref_image_size: str | int,
+    ref_image_size: str,
     cache: MaterialLatentCache | None = None,
     cache_tag: tuple = (),
     disk: Any = None,
@@ -1060,6 +1215,13 @@ def _trim_audio_latent(latent: torch.Tensor, max_rt: int) -> torch.Tensor:
     return latent[..., : int(max_rt)].clone()
 
 
+def _anchor_target_latent_hw(width: int, height: int) -> tuple[int, int]:
+    """Director ``_anchor_target_latent_hw``: pixel canvas -> padded latent grid."""
+    h = max(1, int(height) // 16)
+    w = max(1, int(width) // 16)
+    return ((h + 1) // 2 * 2, (w + 1) // 2 * 2)
+
+
 def refit_keyframes(
     video_vae,
     anchors: list[dict[str, Any]],
@@ -1073,94 +1235,91 @@ def refit_keyframes(
 ) -> int:
     """Re-encode the anchors at another canvas (the second pass's upscale).
 
-    The pass-1 anchor pixels are re-fitted exactly like the director's
-    ``refit_keyframe_canvas``: centre-crop to the new canvas, encode, soften
-    again with the same strength. The pack's ``frame_rows`` follow the main
-    latent grid, so anchors must be re-encoded whenever that grid changes.
-    A clip anchor has no kept pixels (it can be hundreds of frames), so it is
-    re-decoded from its source file at the same clip length; a source that can
-    no longer be decoded drops the anchor instead of leaving a stale canvas.
-    Audio anchors are canvas-independent and stay untouched.
+    Same contract as the director's ``refit_keyframe_canvas``: an anchor whose
+    latent already sits on the target grid is left untouched; an anchor that
+    kept a single-frame pixel (every image anchor, and a clip cropped down to
+    one frame) is re-fitted and re-encoded; a clip anchor of five frames or
+    more has no kept pixels to recompute from, so it is dropped for this pass —
+    the director drops it too. Audio anchors are canvas-independent.
+
+    The pack's ``frame_rows`` follow the main latent grid, so anchors must be
+    re-encoded whenever that grid changes.
     """
     if not anchors:
         return 0
+    th, tw = _anchor_target_latent_hw(width, height)
+    kept: list[dict[str, Any]] = []
     todo: list[tuple[dict[str, Any], tuple]] = []
+    dropped = 0
     for anchor in anchors:
         kind = anchor.get("_kind", "image")
         if kind == "audio":
+            kept.append(anchor)
             continue
+        latent = anchor.get("latent")
+        if latent is None or tuple(int(v) for v in latent.shape[-2:]) == (th, tw):
+            kept.append(anchor)
+            continue
+        if kind == "video" and int(anchor.get("_n_frames", 0)) > 1:
+            dropped += 1
+            continue
+        kept.append(anchor)
         aug = anchor.get("_noise_aug")
         key = (cache_tag, "kf", anchor["_sha256"], width, height,
                anchor["resolved_frame_index"],
                None if aug is None else round(float(aug), 6))
-        if kind == "video":
-            key += ("clip", int(anchor["_n_frames"]))
         hit = cache.get(key) if cache is not None else None
         if hit is not None:
-            anchor.pop("_frames", None)
             anchor["latent"] = hit.to(video_vae.device)
             continue
         todo.append((anchor, key))
+    if dropped:
+        anchors[:] = kept
+        log.warning(
+            "second-pass canvas %dx%d: dropped %d clip keyframe anchor(s) that "
+            "kept no pixels (director: refit_keyframe_canvas)",
+            int(width), int(height), dropped)
     if not todo:
         return 0
     encoded = 0
-    dropped_ids: set[int] = set()
-    encode_todo: list[tuple[dict[str, Any], tuple]] = []
-    try:
-        # An upscaled canvas has its own disk entries, so a second pass over the
-        # same upload at the same size reuses the encode without the encoder.
-        for anchor, key in todo:
-            if anchor.get("_kind") == "video" or disk is None or disk_tag is None:
-                encode_todo.append((anchor, key))
-                continue
+    pending: list[tuple[dict[str, Any], tuple, str | None]] = []
+    # An upscaled canvas has its own disk entries, so a second pass over the
+    # same upload at the same size reuses the encode without the encoder.
+    for anchor, key in todo:
+        disk_key = None
+        raw = None
+        if disk is not None and disk_tag is not None:
             disk_key = keyframe_disk_key(disk_tag, anchor["_sha256"], width, height)
             raw = disk.get(disk_key)
-            if raw is None:
-                anchor["_refit_disk_key"] = disk_key
-                encode_todo.append((anchor, key))
-                continue
-            aug = anchor.get("_noise_aug")
-            image = resize_image(anchor["image"][:1], width, height, "center")
-            anchor["image"] = image
-            latent = raw.to(video_vae.device)
-            if aug is not None:
-                latent = soften_keyframe_latent(
-                    latent, float(aug), int(anchor["resolved_frame_index"]))
-            if cache is not None:
-                cache.put(key, latent.detach().to("cpu", copy=True))
-            anchor["latent"] = latent
-            encoded += 1
-        if encode_todo:
-            video_vae.encoder_to_compute()
+        if raw is None:
+            pending.append((anchor, key, disk_key))
+            continue
+        image = resize_image(anchor["image"][:1], width, height, "center")
+        anchor["image"] = image
+        latent = raw.to(video_vae.device)
+        aug = anchor.get("_noise_aug")
+        if aug is not None:
+            latent = soften_keyframe_latent(
+                latent, float(aug), int(anchor["resolved_frame_index"]))
+        if cache is not None:
+            cache.put(key, latent.detach().to("cpu", copy=True))
+        anchor["latent"] = latent
+        encoded += 1
+    if not pending:
+        return encoded
+    try:
+        video_vae.encoder_to_compute()
         with torch.inference_mode():
-            for anchor, key in encode_todo:
+            for anchor, key, disk_key in pending:
+                image = resize_image(anchor["image"][:1], width, height, "center")
+                latent = video_vae.encode_native(anchor_pixels(image))
+                anchor["image"] = image
+                if disk_key is not None:
+                    disk.put(disk_key, latent, {
+                        "kind": "keyframe", "sha256": anchor["_sha256"],
+                        "canvas": [int(width), int(height)],
+                        "frame_index": int(anchor["resolved_frame_index"])})
                 aug = anchor.get("_noise_aug")
-                if anchor.get("_kind") == "video":
-                    frames = _reload_clip(anchor, width, height)
-                    if frames is None:
-                        log.warning(
-                            "keyframe clip %s could not be re-decoded for the "
-                            "second-pass canvas; dropping the anchor",
-                            anchor.get("_path") or anchor["_sha256"][:12])
-                        dropped_ids.add(id(anchor))
-                        continue
-                    latent = video_vae.encode_streamed(
-                        frames_to_vae_pixels(frames), clips_per_batch=2)
-                    del frames
-                    anchor.pop("_frames", None)
-                else:
-                    image = resize_image(anchor["image"][:1], width, height, "center")
-                    latent = video_vae.encode_native(anchor_pixels(image))
-                    anchor["image"] = image
-                    disk_key = anchor.pop("_refit_disk_key", None)
-                    if disk_key is None and disk is not None and disk_tag is not None:
-                        disk_key = keyframe_disk_key(
-                            disk_tag, anchor["_sha256"], width, height)
-                    if disk_key is not None and disk is not None:
-                        disk.put(disk_key, latent, {
-                            "kind": "keyframe", "sha256": anchor["_sha256"],
-                            "canvas": [int(width), int(height)],
-                            "frame_index": int(anchor["resolved_frame_index"])})
                 if aug is not None:
                     latent = soften_keyframe_latent(
                         latent, float(aug), int(anchor["resolved_frame_index"]))
@@ -1169,27 +1328,8 @@ def refit_keyframes(
                 anchor["latent"] = latent
                 encoded += 1
     finally:
-        if encode_todo:
-            video_vae.encoder_to_host()
-    if dropped_ids:
-        anchors[:] = [anchor for anchor in anchors if id(anchor) not in dropped_ids]
+        video_vae.encoder_to_host()
     return encoded
-
-
-def _reload_clip(anchor: dict[str, Any], width: int, height: int) -> torch.Tensor | None:
-    """A clip anchor's frames, re-decoded at the second-pass canvas."""
-    path = anchor.get("_path")
-    n = int(anchor.get("_n_frames", 0))
-    if not path or n <= 0:
-        return None
-    try:
-        raw = decode_video_frames(path, limit=n)
-    except Exception as exc:  # a vanished upload must not kill the second pass
-        log.warning("keyframe clip re-decode failed (%s)", exc)
-        return None
-    if int(raw.shape[0]) < n:
-        return None
-    return _resize_frames(raw[:n], width, height, "center")
 
 
 def encode_reference_videos(
