@@ -648,8 +648,9 @@ def _second_params(
     ``second.model`` defaults to pass 1's checkpoint; ``second.loras`` /
     ``second.attention_backend`` default to pass 1's set (``None`` / ``""``
     here). A differing checkpoint or LoRA set inside ``pair`` is accepted by
-    ``series`` (it runs as two phases, one weight set at a time) and refused by
-    a single ``generate`` call (see :func:`_pair_weights_differ`). An
+    ``series`` (every segment samples pass 1, upscales and samples pass 2 on
+    its own card, with both sets resident and shared across cards) and refused
+    by a single ``generate`` call (see :func:`_pair_weights_differ`). An
     attention-kernel swap is always a single render.
     """
     merged: dict[str, Any] = {}
@@ -752,11 +753,11 @@ def _pair_weights_differ(params: dict[str, Any], second: dict[str, Any]) -> bool
 
 
 _PAIR_WEIGHTS_ONE_SET = (
-    "pass 1 and pass 2 use different weights (checkpoint / LoRA); one generate "
-    "call holds one weight set at a time. Send this as a `series` request -- a "
-    "`pair` series with a different pass-2 set runs as two phases in one "
-    "submission (pass 1 for the whole film, release its weights, then pass 2 "
-    "from the pass-1 slots)."
+    "pass 1 and pass 2 use different weights (checkpoint / LoRA); a single "
+    "generate call renders one clip on one card, so it cannot overlap the two "
+    "passes. Send this as a `series` request -- a `pair` series keeps both "
+    "weight sets resident and runs every segment's pass 1 and pass 2 on its "
+    "own card in parallel across cards."
 )
 
 
@@ -1265,15 +1266,6 @@ def _validate_series(data: dict[str, Any], config: ServiceConfig) -> dict[str, A
         raise ValueError(
             "`second_stage`='direct' (仅二采) reads the pass-1 latents from the "
             "on-disk segment cache; this service runs with caching disabled"
-        )
-    if (params["second_stage"] == "pair" and _pair_weights_differ(params, second)
-            and config.cache_max_bytes <= 0):
-        # a differing pass-2 weight set makes the pair run two phases: the
-        # pass-1 latents are staged in the on-disk slot cache for phase 2
-        raise ValueError(
-            "`second_stage`='pair' with a different pass-2 checkpoint / LoRA "
-            "runs as two phases (pass 1, then pass 2 from the pass-1 slots in "
-            "the on-disk cache); this service runs with caching disabled"
         )
     params["second"] = second
     _check_lora_fits(second["model"], second.get("loras"), config, "second.loras")

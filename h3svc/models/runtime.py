@@ -974,39 +974,65 @@ class ModelRuntime:
         with self._lock:
             bundle = self._bundles.get(key)
             if bundle is not None:
+                # A pair run alternates weight sets per segment: pass 1 -> pass 2
+                # on one card, then the *next* segment comes back for pass 1.
+                # That return is a cache hit, but the card still holds the
+                # pass-2 set's resident window (~13 GB); preloading pass 1 on
+                # top of it exceeds the card and dies with a CUDA OOM. Hand the
+                # window over exactly like a fresh build does.
+                if self._current != key:
+                    self._hand_over_window(key, model, signature)
                 self._current = key
                 return bundle
             # A different weight set (checkpoint and/or LoRA) was asked for.
-            # Supported callers never do this inside one job -- a ``pair`` run
-            # with a different pass-2 set is rejected at the API and split into
-            # ``off`` + ``direct`` -- so this is a switch between jobs, where
-            # the previous job already ran ``release_dit_host``. The old card
-            # window still goes back first (two 12-block windows do not fit on
-            # a 15.83 GiB card) and any host copy still held by a donor is
-            # shared read-only with the cards that adopted it, so it is only
-            # freed by ``release_dit_host`` / ``drop_bundle``.
+            # Inside one job this is the pass-2 set of a ``pair``: the two sets
+            # stay side by side in ``_bundles`` and switching is a lookup. Only
+            # the card's resident window has to change hands (two 12-block
+            # windows do not fit on a 15.83 GiB card); the old host copy stays
+            # pinned for the next segment's pass 1, shared read-only with the
+            # cards that adopted it, and is freed by ``release_dit_host`` /
+            # ``drop_bundle`` when sampling ends.
             for other_key, other in list(self._bundles.items()):
                 if other_key == key:
                     continue
-                log.info("switching DiT from %s%s to %s%s",
-                         other.model, f"+{len(other.lora)}lora" if other.lora else "",
-                         model, f"+{len(signature)}lora" if signature else "")
-                try:
-                    other.dit.release_resident()
-                except Exception:
-                    log.exception("failed to release the resident window on %s",
-                                  self.config.device)
                 # the VAE pair does not depend on the DiT checkpoint: park it
                 # so the new bundle adopts it instead of re-reading 3.4 GB
                 self._park_vaes(other)
-            if torch.cuda.is_available():
-                with torch.cuda.device(self.config.device):
-                    torch.cuda.empty_cache()
+            self._hand_over_window(key, model, signature)
             bundle = self._build(model, on_stage, should_cancel, loras,
                                  merge_devices=merge_devices)
             self._bundles[key] = bundle
             self._current = key
             return bundle
+
+    def _hand_over_window(
+        self,
+        keep: tuple[str, tuple[tuple[str, float], ...]],
+        model: str,
+        signature: tuple[tuple[str, float], ...],
+    ) -> None:
+        """Return every other signature's resident window before a preload.
+
+        Only one block window fits on a card, and sampling alternates between
+        the two sets in both directions; the outgoing window has to go back
+        first. ``get`` needs this on cache hits too — releasing only while
+        *building* the other set left a stale window behind and the next
+        segment's pass 1 died with a CUDA OOM.
+        """
+        for other_key, other in list(self._bundles.items()):
+            if other_key == keep:
+                continue
+            log.info("switching DiT from %s%s to %s%s",
+                     other.model, f"+{len(other.lora)}lora" if other.lora else "",
+                     model, f"+{len(signature)}lora" if signature else "")
+            try:
+                other.dit.release_resident()
+            except Exception:
+                log.exception("failed to release the resident window on %s",
+                              self.config.device)
+        if torch.cuda.is_available():
+            with torch.cuda.device(self.config.device):
+                torch.cuda.empty_cache()
 
     def _build(
         self,

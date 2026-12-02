@@ -26,7 +26,7 @@ from .dit import (FINAL_CHUNK_TOKENS, MLP_CHUNK_ROWS, PackedLayout,
                   pad_to_patch_size, set_activation_chunk)
 from .dit_loader import build_dit, load_dit_weights
 from .lora import LoraFile, merge_batch
-from .offload import BlockStreamer, _STREAM_SLOTS
+from .offload import BlockStreamer, _STREAM_SLOTS, clear_cuda_last_error
 from .tensor_index import CheckpointIndex, read_index
 from .weights import get_module as _get_module
 
@@ -565,8 +565,15 @@ class OffloadDiT:
                 try:
                     pinned = host.pin_memory()
                 except RuntimeError:
-                    # the shell still works pageable; uploads just stop overlapping
+                    # the shell still works pageable; uploads just stop overlapping.
+                    # The failed page-lock latches an error on this thread, which
+                    # would surface as a phantom OOM at the next kernel launch
+                    # (measured: the segment's first continuation clone).
                     self.stats["pin_failures"] = self.stats.get("pin_failures", 0) + 1
+                    latched = clear_cuda_last_error(self.device)
+                    log.warning("pinning the DiT shell failed on %s (thread %r, "
+                                "latched=%s); the shell uploads pageable",
+                                self.device, threading.current_thread().name, latched)
                     return
                 table[tensor] = pinned
                 tensor.data = pinned
@@ -576,6 +583,7 @@ class OffloadDiT:
                 self.model.adaln_t_table = self._adaln_host
             except RuntimeError:
                 self.stats["pin_failures"] = self.stats.get("pin_failures", 0) + 1
+                clear_cuda_last_error(self.device)
 
     def _open_reader(self) -> CheckpointReader:
         """One mapping for every block: block loads never remap the 19GB file.
@@ -1119,11 +1127,22 @@ class OffloadDiT:
         Sampling is over when the series decodes, so the blocks the forward
         loop kept in place would only crowd the VAE decoder; the next forward
         re-uploads them (one ~2 s burst) if this DiT is sampled again.
+
+        The window bookkeeping goes to 0 with the placement: ``_solve_window``
+        counts the blocks it returns in ``window`` as still on the card, and a
+        stale count made the next forward stage them a second time.  Measured
+        on a pair run: pass 2 hands the card to the next segment's pass 1, the
+        solve kept saying "22 resident", ``place_window`` re-uploaded 22 blocks
+        next to the decoder and the forward died with 141 MiB free.
         """
         self.streamer.release_all()
+        self.streamer.set_resident_window(0)
+        self.stats["resident_window"] = 0
 
     def release_gpu(self) -> None:
         self.streamer.release_all()
+        self.streamer.set_resident_window(0)
+        self.stats["resident_window"] = 0
         self.shell_to_host()
 
     @property

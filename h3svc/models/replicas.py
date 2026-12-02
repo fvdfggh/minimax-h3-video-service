@@ -141,10 +141,10 @@ class ReplicaPool:
         self.devices = config.replica_devices
         self._build_lock = threading.Lock()
         #: serializes "read a new 18 GB host copy" so two checkpoints are never
-        #: streamed off the disk at the same time. A job holds one weight set
-        #: at a time: a ``pair`` whose pass-2 set differs runs as two phases,
-        #: and the pass-1 host copies are dropped before the pass-2 set is
-        #: read, so the switch happens between phases as well as between jobs.
+        #: streamed off the disk at the same time. A ``pair`` whose pass-2 set
+        #: differs keeps both signatures resident -- the first card that reaches
+        #: its pass 2 reads the second set while the others keep sampling pass 1,
+        #: and they adopt its pinned host copy instead of reading it again.
         #: ``release_dit_host`` takes the same gate, so a free cannot land in
         #: the middle of a read.
         self._switch_lock = threading.Lock()
@@ -632,10 +632,11 @@ class ReplicaPool:
         """Read the donor's 18 GB and record it, holding the gate throughout.
 
         The gate serializes *reads*: two checkpoints streaming off the disk at
-        once would double the host traffic for nothing. One set stays resident
-        per job -- a ``pair`` run that names a different pass-2 weight set is
-        rejected at the API (run ``off`` then ``direct`` instead), and
-        ``release_dit_host`` returns the set when sampling ends.
+        once would double the host traffic for nothing. A ``pair`` with a
+        different pass-2 set reaches this while its other cards still sample
+        pass 1: the second set is read once here, adopted by the cards waiting
+        on this key, and both sets stay resident until ``release_dit_host``
+        returns them when sampling ends.
         """
         with self._switch_lock:
             # the caller may have named cards; otherwise borrow every replica

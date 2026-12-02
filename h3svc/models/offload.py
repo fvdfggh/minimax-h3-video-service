@@ -26,6 +26,28 @@ import torch.nn as nn
 log = logging.getLogger(__name__)
 
 
+def clear_cuda_last_error(device: str | torch.device | None = None) -> bool:
+    """Consume the calling thread's latched CUDA error; True if one was latched.
+
+    A failed ``cudaHostAlloc`` leaves ``cudaErrorMemoryAllocation`` latched as
+    the thread's last error even though the caller handles it (we fall back to
+    pageable memory). Only ``cudaGetLastError`` consumes that latch, and the
+    next kernel launch on the thread is exactly what performs that check: left
+    alone it raises "CUDA error: out of memory" with free VRAM -- measured as a
+    13.5 MiB clone failing with 13.59 GiB driver-free. The throwaway launch is
+    the only torch-visible consumer; a ctypes ``cudaGetLastError`` on
+    ``cudart64_*.dll`` reads a second runtime instance and clears nothing.
+    """
+    if not torch.cuda.is_available():
+        return False
+    where = torch.cuda.current_device() if device is None else device
+    try:
+        torch.zeros(1, dtype=torch.uint8, device=where)
+        return False
+    except RuntimeError:
+        return True
+
+
 def adopt_module_state(
     donor: nn.Module,
     own: nn.Module,
@@ -370,9 +392,17 @@ class BlockStreamer:
             flat = torch.empty(total, dtype=torch.uint8, pin_memory=self.pin_host)
         except RuntimeError:
             # pinned host memory can be capped by policy; pageable still works,
-            # the upload just stops overlapping cleanly
+            # the upload just stops overlapping cleanly. The failed allocation
+            # also leaves an error latched on this thread -- consume it or the
+            # next kernel launch here dies with a phantom OOM (see
+            # :func:`clear_cuda_last_error`).
             self.stats["pin_failures"] += 1
             self.pin_host = False
+            latched = clear_cuda_last_error(self.device)
+            log.warning("pinning %d MiB of host memory failed on %s (thread %r, "
+                        "latched=%s); this bundle uploads pageable",
+                        total >> 20, self.device, threading.current_thread().name,
+                        latched)
             flat = torch.empty(total, dtype=torch.uint8)
         entries, layout = [], []
         for tensor, offset in zip(tensors, spans):
@@ -590,7 +620,11 @@ class BlockStreamer:
             try:
                 finish.synchronize()
                 ms = start.elapsed_time(finish)
-            except RuntimeError:
+            except RuntimeError as exc:
+                # an async failure stays latched on the thread as well; drop the
+                # latch so the next launch reports its own error, not this one
+                clear_cuda_last_error(self.device)
+                log.warning("H2D timing event failed on %s: %s", self.device, exc)
                 continue
             slowest_ms += ms
             total_bytes += nbytes

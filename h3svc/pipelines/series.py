@@ -64,12 +64,11 @@ the predecessor's pass-2 latent is missing and a selected segment needs it, the
 run fails with that segment named instead of producing a hard cut in its place.
 
 一采+二采 with **two weight sets** (``second.model`` / ``second.loras`` differing
-from pass 1) runs as two phases inside one submission: every segment's pass 1
-first (latents into their positional slots, nothing decoded), then the pass-1
-checkpoints are handed back to the OS, then every segment's pass 2 from those
-slots with the pass-2 set.  The service holds one weight set at any moment, the
-pass-1 environment is never decoded for the deliverable, and the film is decoded
-and exported once.
+from pass 1) is still one segment-level pipeline: each segment samples pass 1,
+upscales and samples pass 2 on its card while the other cards work on other
+segments.  Both sets stay resident (one bundle per signature in the runtime),
+the second set is read once by whichever card reaches its pass 2 first and
+adopted by the rest, and both are returned to the OS when sampling ends.
 """
 
 from __future__ import annotations
@@ -570,94 +569,32 @@ def _decode_segment(
     return pixels, waveform, timings
 
 
-class _BandContext:
-    """A ``JobContext`` view that maps one phase's 0..100 onto a band.
-
-    A 一采+二采 job that needs two weight sets runs the whole first pass and
-    then the whole second pass in one submission; each phase has its own
-    start-to-finish percent, and the job bar still only moves forward.  Every
-    other attribute is the real context's (``log_line``, ``job``, ``config``,
-    ``output_dir``, ``check_cancelled`` …).
-    """
-
-    __slots__ = ("_base", "_lo", "_hi", "_label")
-
-    def __init__(self, base: JobContext, lo: float, hi: float, label: str) -> None:
-        self._base = base
-        self._lo = float(lo)
-        self._hi = float(hi)
-        self._label = label
-
-    def progress(self, percent: float, stage: str, message: str | None = None,
-                 **detail: Any) -> None:
-        pct = self._lo + (self._hi - self._lo) * max(
-            0.0, min(100.0, float(percent))) / 100.0
-        if message:
-            message = f"{self._label}：{message}"
-        detail.setdefault("pass", self._label)
-        self._base.progress(pct, stage, message, **detail)
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._base, name)
-
-
 async def run_series(ctx: JobContext, params: dict[str, Any]) -> dict[str, Any]:
-    """Entry point: a pair run with two weight sets is split into two phases.
+    """Entry point: one pipeline, every segment runs on its own card.
 
-    This service holds one weight set at a time, so ``second_stage='pair'``
-    whose pass-2 checkpoint / LoRA differs cannot interleave the two passes
-    inside one render.  It runs as 一采 for the whole film (latents to their
-    slots), then 二采 for the whole film from those slots -- one submission,
-    one weight set resident at any moment, one decode.  Everything else,
-    including a pair run on one weight set, is the single call below.
+    A ``pair`` whose pass-2 checkpoint / LoRA differs is **not** split into
+    whole-film phases.  ``ModelRuntime`` keeps one bundle per
+    ``(model, LoRA set)`` signature and the pool registers each as its own
+    host donor, so a segment samples pass 1, upscales and samples pass 2 on
+    its card while the other cards work on other segments -- the same
+    segment-level overlap a single-set series already has.  The second set is
+    read once (the first card that reaches its pass 2), adopted by the rest
+    from its pinned host copy, and both sets go back to the OS when sampling
+    ends.  The director never splits a film for a weight change either.
     """
     plan = build_plan(params)
     if plan["upscale"] is not None and not plan["direct"] and _pair_weights_differ(plan):
-        return await _run_pair_in_two_phases(ctx, params, plan)
+        second = second_plan_key(plan) or {}
+        ctx.log_line(
+            "二采用另一套权重：按段并行（每段在自己卡上一采→放大→二采），"
+            "开跑前没有整片分阶段；"
+            f"一采 {plan['model']} + {len(plan['loras'] or [])} LoRA → 二采 "
+            f"{second.get('model') or plan['model']} + "
+            f"{len(second.get('loras') or [])} LoRA")
     return await _run_series(ctx, params)
 
 
-async def _run_pair_in_two_phases(
-    ctx: JobContext, params: dict[str, Any], plan: dict[str, Any]
-) -> dict[str, Any]:
-    second = second_plan_key(plan) or {}
-    ctx.log_line(
-        "二采用另一套权重，改为一采+二采两阶段跑："
-        f"一采 {plan['model']} + {len(plan['loras'] or [])} LoRA → 二采 "
-        f"{second.get('model') or plan['model']} + "
-        f"{len(second.get('loras') or [])} LoRA；"
-        "两阶段之间释放上一套权重，整片只解一次码")
-    # Pass 1: every segment, nothing decoded. ``upscale`` is dropped and
-    # ``second_stage`` goes 'off': this phase must not read slots back (it is
-    # what fills them) and must not sample a second pass.
-    first = await _run_series(
-        _BandContext(ctx, 0.0, 50.0, "一采"),
-        {key: value for key, value in params.items() if key != "upscale"}
-        | {"second_stage": "off"},
-        pass1_only=True,
-    )
-    # Pass 2 is exactly 仅二采: every selected segment resamples from its
-    # pass-1 slot, so the only DiT this phase builds is the pass-2 set.  The
-    # encoded prompts carry over -- the text tower sees the same prompts.
-    result = await _run_series(
-        _BandContext(ctx, 50.0, 100.0, "二采"),
-        {**params, "second_stage": "direct"},
-        prepared_in=first.get("prepared"),
-        second_stage="pair",
-        prior_s=float((first.get("timings") or {}).get("total_s") or 0.0),
-    )
-    return result
-
-
-async def _run_series(
-    ctx: JobContext,
-    params: dict[str, Any],
-    *,
-    pass1_only: bool = False,
-    prepared_in: list[dict[str, Any] | None] | None = None,
-    second_stage: str | None = None,
-    prior_s: float = 0.0,
-) -> dict[str, Any]:
+async def _run_series(ctx: JobContext, params: dict[str, Any]) -> dict[str, Any]:
     plan = build_plan(params)
     config = ctx.config
     disk_cache = config.cache_max_bytes > 0
@@ -756,15 +693,16 @@ async def _run_series(
         upstream = spec["key"]
 
     series_key = _series_key(plan, segment_keys)
-    # Positional pass-1 slots: a second-pass request that changed a prompt (so
-    # every content key moved) can still start pass 2 from the previous render
-    # of the same timeline position — the director's ``segment_slots`` + prev.
-    # Pass-1 latents are pass-2-weight independent, so they live under the
-    # pass-1 namespace; pass-2 slots (the only legal pins for a 仅二采 chain)
-    # carry the pass-2 weight set and get their own.
+    # Positional pass-1 slots: 仅二采 (``direct``) is the only mode that starts
+    # from a previous render of the same timeline position — the director's
+    # ``segment_slots`` + prev.  Pass-1 latents are pass-2-weight independent,
+    # so they live under the pass-1 namespace; pass-2 slots (the only legal pins
+    # for a 仅二采 chain) carry the pass-2 weight set and get their own.
+    # 一采+二采 always samples pass 1: reading a cached pass-1 latent there
+    # would silently turn it into 仅二采.
     slot_scope = slots.scope_digest(plan, params.get("scope"))
     slot_scope2 = slots.scope_digest_pass2(plan, params.get("scope"))
-    reuse_slots = plan["upscale"] is not None and disk_cache
+    reuse_slots = plan["direct"] and disk_cache
     # A run always renders: the whole-series result cache is written below (so
     # 导出 can answer from it) but never probed here — clicking 运行 means
     # re-sampling, and 导出 is the path that is allowed to reuse.
@@ -976,16 +914,16 @@ async def _run_series(
                 return await reuse_unselected(pos)
             # A run always samples. The segment cache below is written, never
             # read here: 导出 is the path that answers from it.
-            # ★ 位置回退：内容键（含 prompt / 上游键）变了，但同一个段位上一次
-            #   跑过二采 ⇒ 直接拿它的一采 latent，只跑二采。只在本次请求真的
-            #   要二采（upscale 非空）时读，普通重跑依旧完整采一采。
+            # 仅二采 is the only mode that reads a pass-1 slot; 一采+二采 must
+            # sample pass 1 itself, even when this timeline position still has
+            # an older pass-1 latent on disk.
             slot_base = None
             if reuse_slots:
                 slot_base = slots.load(config, slot_scope, slots.STAGE_PASS1, pos)
                 if slot_base is not None:
                     ctx.log_line(
-                        f"{label}: content key changed; reusing the pass-1 latent "
-                        f"of slot {slot_scope[:12]}/{pos} for the second pass",
+                        f"{label}: 仅二采: reusing the pass-1 latent "
+                        f"of slot {slot_scope[:12]}/{pos}",
                         level="info")
                     # no pass-1 sampling this time, so the downstream segment's
                     # continuation would otherwise wait on an empty relay
@@ -1262,27 +1200,24 @@ async def _run_series(
                     None, slots.store, config, slot_scope2, slots.STAGE_PASS2, pos,
                     final["video"], final["audio"],
                     {"key": spec["key"], "hit": False, "slot": slot_base is not None})
-            if not pass1_only:
-                # the pass-1 phase of a two-weight-set pair exists to fill the
-                # pass-1 slots and writes no pair-shaped content entry
-                await loop.run_in_executor(None, _save_segment, config, spec["key"], base, final, {
-                    "index": spec["index"],
-                    "vae": plan["vae"],
-                    "prompt_chars": len(spec["prompt"]),
-                    "seed": spec["seed"],
-                    "pinned": spec["pinned"],
-                    "trim_frames": spec["trim_frames"],
-                    "sample_frames": spec["latents"]["frame_count"],
-                    "export_frames": spec["export_frames"],
-                    "keyframes": len(spec["keyframes"]),
-                    "references": len(spec["references"]),
-                    "videos": len(spec["videos"]),
-                    "audios": len(spec["audios"]),
-                    "reference_drops": spec["reference_drops"],
-                    "materials": rendered.get("materials") or {},
-                    "upscale": rendered["upscale"],
-                    "timings": timings,
-                })
+            await loop.run_in_executor(None, _save_segment, config, spec["key"], base, final, {
+                "index": spec["index"],
+                "vae": plan["vae"],
+                "prompt_chars": len(spec["prompt"]),
+                "seed": spec["seed"],
+                "pinned": spec["pinned"],
+                "trim_frames": spec["trim_frames"],
+                "sample_frames": spec["latents"]["frame_count"],
+                "export_frames": spec["export_frames"],
+                "keyframes": len(spec["keyframes"]),
+                "references": len(spec["references"]),
+                "videos": len(spec["videos"]),
+                "audios": len(spec["audios"]),
+                "reference_drops": spec["reference_drops"],
+                "materials": rendered.get("materials") or {},
+                "upscale": rendered["upscale"],
+                "timings": timings,
+            })
             progress_done[pos] = 1.0
             # card_s is the honest per-card number; total_s also contains the
             # wait for the upstream segment, which is why the six of them form
@@ -1465,22 +1400,8 @@ async def _run_series(
             runtimes[anchor].drop_text()
         return len(pending), monotonic() - marker
 
-    if prepared_in is not None:
-        # 二采 phase of a two-weight-set pair: the prompts were encoded against
-        # the same text tower in the pass-1 phase, and ``context`` is a CPU
-        # tensor, so it carries over as-is.  Build this phase's DiT set in the
-        # background while the materials phase runs, exactly like the encode
-        # path does.
-        prepared[:] = prepared_in
-        prepared_count, prompt_s = len(needed), 0.0
-        prompt_cards[:] = _claim_prompt_cards()
-        ctx.log_line(
-            f"prompt phase: reusing {prepared_count} prompt encode(s) from the "
-            "first phase (same text tower, no re-encode)")
-        _start_dit_preparations()
-    else:
-        prepared_count, prompt_s = await _encode_prompts()
-    if prepared_count and prepared_in is None:
+    prepared_count, prompt_s = await _encode_prompts()
+    if prepared_count:
         ctx.log_line(
             f"prompt phase: {prepared_count} prompt(s) ready in {prompt_s:.1f}s "
             f"({prompt_s / prepared_count:.1f}s each)")
@@ -1763,9 +1684,7 @@ async def _run_series(
     runs = _selection_runs(specs, needed)
     run_joiners: dict[int, media.FrameJoiner] = {}
     joiners: list[media.FrameJoiner] = []
-    # the pass-1 phase of a two-weight-set pair writes no clips, so it opens
-    # no join writer either (an opened-but-unfed writer must be aborted)
-    if plan["enabled"] and not pass1_only:
+    if plan["enabled"]:
         for number, run in enumerate(runs, start=1):
             target = out_dir / (MP4_NAME if number == 1 else RUN_MP4 % number)
             joiner = media.FrameJoiner(target, fps=fps,
@@ -1905,29 +1824,6 @@ async def _run_series(
             ctx.check_cancelled()
 
     try:
-        if pass1_only:
-            # 一采 phase of a two-weight-set pair: sample every segment, write
-            # the pass-1 slots, and stop. Nothing is decoded (the deliverable
-            # is the second pass), so there is no decode pool, no encode, no
-            # join, and no series-cache entry.
-            await asyncio.gather(*seg_tasks)
-            ctx.log_line(
-                "pass-1 phase complete: every segment's pass-1 latent is in its slot")
-            for card in sorted(render_cards):
-                try:
-                    runtimes[card].release_dit_resident()
-                except Exception:
-                    log.exception(
-                        "releasing the DiT resident window on card %d failed", card)
-            job_devices = [runtimes[card].device for card in sorted(render_cards)]
-            freed = await loop.run_in_executor(
-                None, functools.partial(manager.release_dit_hosts, job_devices))
-            ctx.log_line(
-                f"pass-1 weights released on {len(job_devices)} card(s) "
-                f"({freed} bundle(s)); the pass-2 phase loads the other set")
-            return {"kind": "series-pass1", "segment_keys": segment_keys,
-                    "prepared": prepared,
-                    "timings": {"total_s": round(monotonic() - started, 3)}}
         # ---- unified tail: the pool attaches to a card the moment the chain
         # releases it, while the remaining cards still sample ----
         # Decoding one segment at a time mid-chain leaves a card idle the moment
@@ -2037,20 +1933,14 @@ async def _run_series(
                      phase="export", stage_percent=0.0)
 
         own_s = monotonic() - started
-        timings = {"total_s": round(own_s + prior_s, 3)}
-        if prior_s:
-            # the two-phase pair: this call is the pass-2 phase, and the job's
-            # wall clock is both phases together
-            timings["pass1_s"] = round(prior_s, 3)
-            timings["pass2_s"] = round(own_s, 3)
+        timings = {"total_s": round(own_s, 3)}
         result = _series_result(ctx, plan, segment_keys, series_key,
                                 frames_total=frames_total, audio_seconds=audio_seconds,
                                 output_size=(int(info["width"]), int(info["height"])),
                                 segments_meta=segments_meta, timings=timings,
                                 chains=sched.chains, slot_scope=slot_scope,
                                 merge_mode=info.get("mode"),
-                                runs=runs, run_files=run_files,
-                                second_stage=second_stage)
+                                runs=runs, run_files=run_files)
         if disk_cache:
             try:
                 with diskcache.lease(cache_dir):
@@ -2136,7 +2026,6 @@ def _series_result(
     merge_mode: str | None = None,
     runs: list[list[int]] | None = None,
     run_files: list[str] | None = None,
-    second_stage: str | None = None,
 ) -> dict[str, Any]:
     out_dir = ctx.output_dir
     files = []
@@ -2194,12 +2083,8 @@ def _series_result(
             "base_height": plan["height"],
             "upscale": plan["upscale"],
             "upscale_megapixels": plan["upscale_megapixels"],
-            "second_stage": (second_stage
-                             or ("direct" if plan["direct"]
-                                 else ("pair" if plan["upscale"] is not None else "off"))),
-            # the run was split into pass-1 and pass-2 phases because the two
-            # passes use different weights; one submission, one weight set at a time
-            "two_phase": bool(second_stage),
+            "second_stage": ("direct" if plan["direct"]
+                             else ("pair" if plan["upscale"] is not None else "off")),
             "frames": frames_total,
             "fps": fps,
             "duration_s": round(frames_total / float(fps), 3),

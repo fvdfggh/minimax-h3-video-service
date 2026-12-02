@@ -959,10 +959,13 @@ def render_clip(
     marker = monotonic()
 
     # ---- the two model configurations -------------------------------------
-    # Pass 2 may run a different attention kernel on the same weights; a
-    # differing checkpoint / LoRA set is only reachable through 仅二采 (a
-    # series 'pair' with two weight sets runs its second phase as 仅二采), and
-    # that path loads the pass-2 set as its *first* and only bundle.
+    # Pass 2 may run a different attention kernel on the same weights, or a
+    # different checkpoint / LoRA set.  The latter is a second bundle slot in
+    # the same runtime (``ModelRuntime._bundles`` is keyed by signature): the
+    # first card that needs the pass-2 set reads it, every other card adopts
+    # its pinned host copy, and the pass-1 set stays resident for the segment
+    # that starts next -- a 'pair' series overlaps pass 1 and pass 2 across
+    # segments instead of splitting the film.
     second_model = second_model or model
     second_loras = loras if second_loras is None else second_loras
     second_backend = second_attention_backend or attention_backend
@@ -979,9 +982,7 @@ def render_clip(
             f"pass2={second_model}+{len(_lora_key(second_loras))}lora/"
             f"{second_backend or '-'}"
             + (" (仅二采: loading the pass-2 config only)" if pass2_only else
-               " (a second weight set inside one render; a series 'pair' with "
-               "two sets runs as two 仅二采-style phases, so this should be "
-               "unreachable)"))
+               " (二采换权重：同一张卡上的第二个 bundle 槽位)"))
 
     # ---- materials: decode/prepare and probe the global latent disk before the
     # model bundle loads. Reference-image and keyframe-image latents are keyed
